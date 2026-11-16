@@ -1,0 +1,15 @@
+name: Implement basics
+description: Small, well-specified changes for comparing implement-agent configurations.
+agent: implement
+configurations:
+  - name: Opus
+    agents:
+      - agent: implement
+        model: claude-opus-5-5
+  - name: Sonnet
+    agents:
+      - agent: implement
+        model: claude-sonnet-5-5
+tasks:
+  - changelog-entry
+  - readme-section

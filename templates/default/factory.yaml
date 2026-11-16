@@ -1,0 +1,8 @@
+schemaVersion: v1alpha1
+name: __FACTORY_NAME__
+description: Turns requests into reviewed changes, with people approving specs and merges.
+__REPOSITORIES__
+agentDefaults:
+  # `auto` runs on the server's default model and harness (see wf.config.yaml / WF_DEFAULT_MODEL).
+  model: auto
+  runner: local

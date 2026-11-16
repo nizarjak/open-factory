@@ -1,0 +1,113 @@
+/*
+ * Design tokens. Graphite neutrals with a drop of green, one orchid accent, and
+ * six state tones reused everywhere. Light is the default; dark follows the OS.
+ */
+:root {
+  color-scheme: light;
+
+  /* Surfaces, from the canvas up */
+  --bg: #f1f4f2;
+  --surface: #fbfcfb;
+  --surface-2: #e8ecea;
+  --surface-3: #dce2df;
+  --sidebar-bg: #e8ecea;
+
+  /* Lines */
+  --border: #d3dad6;
+  --border-strong: #b1bbb6;
+
+  /* Ink */
+  --text: #161a18;
+  --text-2: #47504c;
+  --text-3: #626c67;
+
+  /* The one accent: selection, primary action, unread. Nothing else. */
+  --accent: #992b79;
+  --accent-soft: #f4e2ee;
+  --accent-text: #8a2470;
+  /* Filled accent (primary button, badge) and the ink that sits on it. */
+  --accent-fill: #992b79;
+  --accent-fill-hover: #812066;
+  --on-accent: #ffffff;
+
+  /* State tones: text color and its tint */
+  --st-queued: #535d58;
+  --st-queued-bg: #e2e7e4;
+  --st-progress: #1b5cad;
+  --st-progress-bg: #dce8f8;
+  --st-waiting: #855600;
+  --st-waiting-bg: #f6e9c6;
+  --st-ok: #1c6b3a;
+  --st-ok-bg: #d9eee0;
+  --st-fail: #ad2820;
+  --st-fail-bg: #f9dedb;
+  --st-muted: #626c67;
+
+  /* Diff and data marks */
+  --diff-add-bg: #e1f3e6;
+  --diff-del-bg: #fbe5e2;
+  --viz: #5b6863;
+
+  --shadow: 0 8px 28px rgb(18 26 22 / 16%);
+  --scrim: rgb(14 18 17 / 40%);
+
+  --font: system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+  --mono: ui-monospace, 'SF Mono', 'Cascadia Code', 'JetBrains Mono', Menlo, Consolas, 'Liberation Mono', monospace;
+
+  --radius: 4px;
+  --radius-sm: 2px;
+  --sidebar-w: 236px;
+  --topbar-h: 44px;
+  --gutter: 28px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+
+    --bg: #0e1211;
+    --surface: #151a18;
+    --surface-2: #1d2421;
+    --surface-3: #28312d;
+    --sidebar-bg: #0a0d0c;
+
+    --border: #28312d;
+    --border-strong: #414d47;
+
+    --text: #e6ebe8;
+    --text-2: #aab4af;
+    --text-3: #8a9590;
+
+    --accent: #e08ccc;
+    --accent-soft: #3a1f33;
+    --accent-text: #e9a2d8;
+    --accent-fill: #a5398a;
+    --accent-fill-hover: #b6489b;
+    --on-accent: #ffffff;
+
+    --st-queued: #aab4af;
+    --st-queued-bg: #252d2a;
+    --st-progress: #8bb9f8;
+    --st-progress-bg: #162943;
+    --st-waiting: #e7b95e;
+    --st-waiting-bg: #392c0f;
+    --st-ok: #80d19b;
+    --st-ok-bg: #14301f;
+    --st-fail: #f5968e;
+    --st-fail-bg: #411a1a;
+    --st-muted: #8a9590;
+
+    --diff-add-bg: #12291a;
+    --diff-del-bg: #351716;
+    --viz: #8f9b96;
+
+    --shadow: 0 8px 28px rgb(0 0 0 / 50%);
+    --scrim: rgb(0 0 0 / 55%);
+  }
+}
+
+@media (max-width: 900px) {
+  :root {
+    --gutter: 16px;
+  }
+}

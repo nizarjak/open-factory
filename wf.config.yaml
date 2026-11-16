@@ -1,0 +1,13 @@
+# Local development setup for working on warp-factories itself.
+# `npm run dev` starts the control plane on :4400 with the demo factory and the scripted mock harness.
+definitions:
+  # A working copy, so scorers, benchmark suites and approved definition changes made while
+  # running never modify the example. Delete .wf to start over from the example.
+  - path: .wf/demo-factory
+    seedFrom: examples/demo-factory
+
+repositories:
+  # A throwaway git repository the demo factory's agents work in (created on first start).
+  demo/sandbox:
+    path: .wf/sandbox-repo
+    init: true

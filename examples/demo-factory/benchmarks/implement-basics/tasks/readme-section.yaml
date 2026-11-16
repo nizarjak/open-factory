@@ -1,0 +1,6 @@
+title: Add a local development section
+prompt: Add a "Local development" section to README.md that explains how to run the project locally.
+successCriteria: >-
+  README.md has a section titled "Local development" with at least one concrete command.
+  The existing content of README.md is unchanged.
+tags: [docs]

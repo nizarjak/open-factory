@@ -1,0 +1,4 @@
+# POST JSON to /api/v1/webhooks/demo/ci with `Authorization: Bearer $DEMO_CI_WEBHOOK_SECRET`.
+authMode: token
+secretName: DEMO_CI_WEBHOOK_SECRET
+deliveryIdHeader: X-CI-Run-Id

@@ -1,0 +1,40 @@
+{
+  "name": "warp-factories",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Self-hostable software factory: a foreman and stage agents that turn requests into reviewed changes. Runs locally, built to move to the cloud.",
+  "bin": {
+    "wf": "./bin/wf.js"
+  },
+  "workspaces": [
+    "web"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "wf": "tsx src/cli.ts",
+    "dev": "concurrently -k -n api,web -c blue,magenta \"npm run dev:api\" \"npm run dev:web\"",
+    "dev:api": "tsx watch --clear-screen=false src/cli.ts dev --harness mock",
+    "dev:claude": "concurrently -k -n api,web -c blue,magenta \"tsx watch --clear-screen=false src/cli.ts dev\" \"npm run dev:web\"",
+    "dev:web": "npm run dev -w web",
+    "build": "tsc -p tsconfig.build.json && npm run build -w web",
+    "start": "node dist/cli.js serve",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test test/*.test.ts"
+  },
+  "dependencies": {
+    "@hono/node-server": "^2.1.8",
+    "croner": "^11.0.0",
+    "hono": "^4.13.18",
+    "yaml": "^2.9.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "concurrently": "^10.0.7",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
+  }
+}

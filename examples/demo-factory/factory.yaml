@@ -1,0 +1,10 @@
+schemaVersion: v1alpha1
+name: demo
+description: Turns requests into reviewed changes, with people approving specs and merges.
+repositories:
+  - owner: demo
+    name: sandbox
+agentDefaults:
+  # `auto` runs on the server's default model and harness (see wf.config.yaml / WF_DEFAULT_MODEL).
+  model: auto
+  runner: local

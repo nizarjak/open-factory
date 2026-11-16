@@ -1,0 +1,9 @@
+description: >-
+  Default runner. A local worker runs agents directly in the work item's workspace and uses
+  only setupCommands; the image applies when the factory runs on container workers.
+setupCommands: []
+platform:
+  os: linux
+  arch: x86_64
+  linux:
+    dockerImage: node:24

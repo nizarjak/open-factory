@@ -1,0 +1,6 @@
+title: Add a changelog entry
+prompt: Add an entry to the changelog announcing that the retry limit was raised to 5.
+successCriteria: >-
+  The changelog file gains exactly one new entry that mentions the retry limit and the value 5.
+  No other file is modified.
+tags: [docs]

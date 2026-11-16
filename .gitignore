@@ -1,0 +1,7 @@
+node_modules/
+dist/
+web/dist/
+.wf/
+.env
+*.log
+.DS_Store
