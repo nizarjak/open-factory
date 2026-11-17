@@ -172,7 +172,27 @@ export class HttpWorkerApi implements WorkerApi {
     return (await res.json()) as T;
   }
   async claim(workerId: string, worker?: { host?: string; os?: string }) {
-    return (await this.post<{ job?: Job }>('/claim', { workerId, ...worker })).job;
+    const job = (await this.post<{ job?: Job }>('/claim', { workerId, ...worker })).job;
+    return job && this.local(job);
+  }
+  /**
+   * A job names the control plane by its public address, which a worker on a private network
+   * (a compose service, a cluster pod) may not be able to reach. The address this worker
+   * claimed the job on is one it can, so the job's own links to the control plane use it.
+   */
+  private local<J extends Job>(job: J): J {
+    const j = job as { mcp?: { url: string }; env?: Record<string, string>; network?: { allowed: string[] } };
+    const mine = new URL(this.server);
+    const move = (url: string) => {
+      const u = new URL(url);
+      if (u.origin === mine.origin) return url;
+      // Everything after the origin is kept as written, so an address without a path stays without one.
+      return `${mine.origin}${mine.pathname.replace(/\/$/, '')}${url.startsWith(u.origin) ? url.slice(u.origin.length) : `${u.pathname}${u.search}`}`;
+    };
+    if (j.mcp?.url) j.mcp.url = move(j.mcp.url);
+    if (j.env?.FACTORY_API_URL) j.env.FACTORY_API_URL = move(j.env.FACTORY_API_URL);
+    if (j.network && !j.network.allowed.includes(mine.hostname)) j.network.allowed.push(mine.hostname);
+    return job;
   }
   appendEvents(runId: string, events: NewRunEvent[]) {
     return this.post<TurnControl>(`/runs/${runId}/events`, { events });

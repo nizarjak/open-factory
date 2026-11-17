@@ -1,9 +1,19 @@
-# A control plane on Postgres with two workers. Not yet run anywhere: see ROADMAP "Still unverified".
+# A control plane on Postgres with two workers.
 #
-#   WF_API_KEY=... WF_WORKER_TOKEN=... ANTHROPIC_API_KEY=... docker compose -f deploy/docker-compose.yml up --build
+#   WF_API_KEY=... WF_WORKER_TOKEN=... docker compose -f deploy/docker-compose.yml up --build -d
 #
-# The control plane keeps definitions, evidence files and its secrets key under /data, so that
-# volume has to survive restarts as well as the database.
+# Settings can also live in deploy/.env (not committed), which compose reads by itself:
+#   WF_API_KEY, WF_WORKER_TOKEN   required
+#   WF_PUBLISH_PORT               the host port, default 4400
+#   WF_PUBLIC_URL                 the address people and webhooks reach the server at
+#   POSTGRES_PASSWORD             default "factory"
+#   ANTHROPIC_API_KEY             for the workers; or store a harness key per factory under Secrets
+#
+# The server starts with no factories. Create one with the `create_factory` tool of its MCP
+# endpoint (<WF_PUBLIC_URL>/api/v1/mcp/factory, with the API key as the bearer token); its
+# definition is then kept under /data. The control plane also keeps evidence files and its
+# secrets key there, so that volume has to survive restarts as well as the database.
+name: warp-factories
 services:
   db:
     image: postgres:17
@@ -20,6 +30,7 @@ services:
 
   server:
     build: ..
+    image: warp-factories:latest
     command: ["serve"]
     depends_on:
       db:
@@ -29,18 +40,25 @@ services:
       WF_EMBEDDED_WORKER: "false"
       WF_DATABASE_URL: postgres://factory:${POSTGRES_PASSWORD:-factory}@db:5432/factory
       WF_PUBLIC_URL: ${WF_PUBLIC_URL:-http://localhost:4400}
+      # A definition kept outside /data: mount one factory directory at /factory and set this to /factory.
+      WF_DEFINITIONS: ${WF_DEFINITIONS:-}
       WF_API_KEY: ${WF_API_KEY:?set an API key}
       WF_WORKER_TOKEN: ${WF_WORKER_TOKEN:?set a worker token}
     ports:
-      - "4400:4400"
+      - "${WF_PUBLISH_PORT:-4400}:4400"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4400/api/v1/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 5s
+      retries: 12
     volumes:
       - data:/data
-      - ../factories:/factory:ro
 
   worker:
-    build: ..
+    image: warp-factories:latest
     command: ["worker", "--server", "http://server:4400"]
-    depends_on: [server]
+    depends_on:
+      server:
+        condition: service_healthy
     deploy:
       replicas: 2
     environment:

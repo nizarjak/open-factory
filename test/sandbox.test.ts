@@ -169,3 +169,24 @@ test('a job carries its runner\'s sandbox and its network policy', async () => {
   store.close();
   fs.rmSync(tmp, { recursive: true, force: true });
 });
+
+test('a remote worker reaches the control plane on the address it claimed the job from', async () => {
+  const http = await import('node:http');
+  const { HttpWorkerApi } = await import('../src/worker/worker.js');
+  const job = {
+    kind: 'turn', mcp: { url: 'http://localhost:4500/api/v1/mcp', token: 't' },
+    env: { FACTORY_API_URL: 'http://localhost:4500', OTHER: 'http://localhost:4500' }, network: { allowed: ['localhost'] },
+  };
+  const server = http.createServer((_req, res) => res.setHeader('content-type', 'application/json').end(JSON.stringify({ job })));
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const claimed = (await new HttpWorkerApi(`http://127.0.0.1:${port}/`).claim('w')) as unknown as typeof job;
+    assert.equal(claimed.mcp.url, `http://127.0.0.1:${port}/api/v1/mcp`);
+    assert.equal(claimed.env.FACTORY_API_URL, `http://127.0.0.1:${port}`);
+    assert.equal(claimed.env.OTHER, 'http://localhost:4500');
+    assert.deepEqual(claimed.network.allowed, ['localhost', '127.0.0.1']);
+  } finally {
+    server.close();
+  }
+});

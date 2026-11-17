@@ -27,17 +27,24 @@ Sources compared against:
 
 ## Still unverified in what exists
 
-- [ ] Docker image has never been built or run, and the Docker backend has only been exercised
-      with a stand-in for the docker client (no daemon was available): real containers, the
-      `--internal` network with the egress proxy, and Claude Code inside the image are unproven.
-- [ ] `wf worker --server` against a remote control plane over HTTP.
+- [x] The image builds and `deploy/docker-compose.yml` runs (2026-11-17, Docker 28 on macOS):
+      a control plane on Postgres 17 through `pg`, two `wf worker --server` workers over HTTP,
+      sign-in with `WF_API_KEY`, a factory created over MCP that survived a restart, and a run
+      claimed and executed by a remote worker. Running it found that workers were sent the
+      control plane's public address, which they could not reach; they now use the address
+      they claim jobs on.
+- [ ] In that stack, a turn with a signed-in Claude Code: without a key the run stopped at
+      "Not logged in", which shows the CLI starts in the image and nothing more.
+- [ ] The Docker backend (a container per turn) has only been exercised with a stand-in for
+      the docker client: real containers and the `--internal` network with the egress proxy
+      are unproven.
 - [ ] The Kubernetes backend against a real cluster: exercised with a stand-in for `kubectl`
       only. Unproven: `kubectl run --rm -i --overrides` with the container replaced, attach and
       exit codes, the shared ReadWriteMany volume, task pods reaching the worker's egress
       proxy, and `deploy/kubernetes.yaml` itself (build the image with
       `--build-arg INSTALL_KUBECTL=true`).
-- [ ] The Postgres store against a real Postgres server through `pg` (tested on PGlite only),
-      and `deploy/docker-compose.yml`, which has never been started.
+- [ ] The Postgres store under load or with more than one control-plane replica: the compose
+      run above was one short run.
 - [ ] The Codex harness against the real Codex CLI (tested against a stand-in that prints the
       event stream OpenAI documents): `-c` overrides before `resume`, `developer_instructions`,
       MCP over HTTP with `bearer_token_env_var`.

@@ -593,6 +593,17 @@ separate worker token (`WF_WORKER_TOKEN`), the HTTP worker protocol, container s
 runs, and signed webhook endpoints for GitHub, Slack, Linear and Jira.
 `deploy/docker-compose.yml` puts those together (Postgres, a control plane, two workers).
 
+```sh
+# deploy/.env (not committed): WF_API_KEY, WF_WORKER_TOKEN, and optionally WF_PUBLISH_PORT,
+# WF_PUBLIC_URL, POSTGRES_PASSWORD, ANTHROPIC_API_KEY
+docker compose -f deploy/docker-compose.yml up -d --build
+```
+
+The server starts with no factories. Create one with the `create_factory` tool of its MCP
+endpoint (`<WF_PUBLIC_URL>/api/v1/mcp/factory`, the API key as the bearer token), or mount a
+definition directory and name it in `WF_DEFINITIONS`. Workers reach the control plane on the
+address given to `--server`, so `WF_PUBLIC_URL` only has to be reachable by people and webhooks.
+
 What a deployment still has to provide or accept:
 
 - **One control plane.** The engine serialises its decisions in-process, so run a single
