@@ -4,11 +4,12 @@ import { EmptyState, Loading, Page } from './components/ui';
 import { FactoryDashboardPage } from './pages/FactoryDashboardPage';
 import { FactoryLayout } from './pages/FactoryLayout';
 import { HomePage } from './pages/HomePage';
+import { InboxPage } from './pages/InboxPage';
 import { NewRequestPage } from './pages/NewRequestPage';
 import { RunDetailPage } from './pages/RunDetailPage';
 import { RunsPage } from './pages/RunsPage';
-import { WorkItemPage } from './pages/WorkItemPage';
-import { WorkItemsPage } from './pages/WorkItemsPage';
+import { TaskPage, WorkItemRedirect, WorkItemsRedirect } from './pages/TaskPage';
+import { TasksPage } from './pages/TasksPage';
 import { FactoriesProvider } from './state/factories';
 
 function NotFound() {
@@ -69,18 +70,27 @@ const router = createBrowserRouter(
       <Route element={<Outlet />} errorElement={<RouteError />}>
         <Route index element={<HomePage />} />
         <Route path="new" element={<NewRequestPage />} />
-        <Route path="work/:id" element={<WorkItemPage />} />
+        <Route path="tasks/:uid" element={<TaskPage />} />
+        <Route path="work/:id" element={<WorkItemRedirect />} />
         <Route path="runs" element={<RunsPage />} />
         <Route path="runs/:id" element={<RunDetailPage />} />
+        <Route path="inbox" element={<InboxPage />} />
+        {/* Team administration loads on demand. */}
+        <Route path="secrets" lazy={async () => ({ Component: (await import('./pages/SecretsPage')).SecretsPage })} />
+        <Route path="users" lazy={async () => ({ Component: (await import('./pages/UsersPage')).UsersPage })} />
+        <Route path="policy" lazy={async () => ({ Component: (await import('./pages/PolicyPage')).PolicyPage })} />
+        <Route path="audit" lazy={async () => ({ Component: (await import('./pages/AuditPage')).AuditPage })} />
         <Route path="f/:uid" element={<FactoryLayout />}>
           <Route index element={<FactoryDashboardPage />} />
-          <Route path="work" element={<WorkItemsPage />} />
+          <Route path="tasks" element={<TasksPage />} />
+          <Route path="work" element={<WorkItemsRedirect />} />
           {/* The configuration pages load on demand; the inbox, runs and dashboard ship in the first chunk. */}
           <Route path="agents" lazy={async () => ({ Component: (await import('./pages/AgentsPage')).AgentsPage })} />
           <Route path="automations" lazy={async () => ({ Component: (await import('./pages/AutomationsPage')).AutomationsPage })} />
           <Route path="scorers" lazy={async () => ({ Component: (await import('./pages/ScorersPage')).ScorersPage })} />
           <Route path="benchmarks" lazy={async () => ({ Component: (await import('./pages/BenchmarksPage')).BenchmarksPage })} />
           <Route path="self-improvement" lazy={async () => ({ Component: (await import('./pages/SelfImprovementPage')).SelfImprovementPage })} />
+          <Route path="memory" lazy={async () => ({ Component: (await import('./pages/MemoryPage')).MemoryPage })} />
           <Route path="definition" lazy={async () => ({ Component: (await import('./pages/DefinitionPage')).DefinitionPage })} />
           <Route path="settings" lazy={async () => ({ Component: (await import('./pages/SettingsPage')).SettingsPage })} />
         </Route>

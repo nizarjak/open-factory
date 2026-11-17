@@ -1,14 +1,18 @@
 /**
  * The tools a running agent uses to act on the factory: dispatching other agents, the human
- * gates, and work-item bookkeeping. Served to agents over MCP (see server/mcp.ts) and called
+ * gates, and task bookkeeping. Served to agents over MCP (see server/mcp.ts) and called
  * directly by the mock harness.
+ *
+ * `report_pr` and `complete_task` are the names Warp's own agents use (see the default foreman
+ * prompt and the GitHub skill in warp-factory-examples). The rest are this project's: Warp does
+ * not publish the tools its harness gives agents for dispatching, questions and hand-offs.
  */
 import { type Definition, type LoadedAgent, spawnableAgents } from '../definition/load.js';
 import { agentFor } from './agents.js';
 import type { Engine } from './engine.js';
 import type { RunRecord } from './store.js';
 import type { AgentType, Artifact, Stage } from './types.js';
-import { STAGES } from './types.js';
+import { STAGES, TERMINAL_STAGES as TERMINAL } from './types.js';
 
 type Args = Record<string, any>;
 interface Ctx { engine: Engine; run: RunRecord; def: Definition; agent: LoadedAgent }
@@ -21,11 +25,12 @@ export interface ToolDef {
   inputSchema: Record<string, unknown>;
   /** root: only the run that owns the work item. spawn: only agents allowed to dispatch others. */
   scope: 'all' | 'root' | 'spawn';
+  /** Offered only when this integration is connected to the factory. */
+  needs?: 'slack' | 'tracker';
   handler(ctx: Ctx, args: Args): Promise<unknown>;
 }
 
 const STAGE_FOR_AGENT: Partial<Record<AgentType, Stage>> = { TRIAGE: 'TRIAGE', SPEC: 'SPEC', IMPLEMENT: 'IMPLEMENT', REVIEW: 'REVIEW', VERIFY: 'REVIEW' };
-const TERMINAL: Stage[] = ['COMPLETE', 'CANCELLED'];
 const obj = (properties: Record<string, unknown>, required: string[] = []) => ({ type: 'object', properties, required, additionalProperties: false });
 const str = (description: string) => ({ type: 'string', description });
 const fail = (message: string): never => {
@@ -35,7 +40,7 @@ const END_TURN = 'End your turn now; you will receive a message when there is so
 
 async function advance(ctx: Ctx, stage: Stage | undefined) {
   if (!stage) return;
-  const wi = await ctx.engine.store.workItems.get(ctx.run.workItemId);
+  const wi = await ctx.engine.store.tasks.get(ctx.run.taskId);
   if (wi && !TERMINAL.includes(wi.stage)) await ctx.engine._setStage(wi, stage);
 }
 
@@ -58,7 +63,7 @@ function repoName(def: Definition, repo: string | undefined): string | undefined
 const TOOLS: ToolDef[] = [
   {
     name: 'run_agents', scope: 'spawn',
-    summary: 'dispatch one or more factory agents on this work item (asynchronous)',
+    summary: 'dispatch one or more factory agents on this task (asynchronous)',
     description: 'Starts child runs for configured factory agents. The runs execute asynchronously and report back to you as messages when they finish.',
     inputSchema: obj({
       summary: str('Why you are dispatching these agents.'),
@@ -78,7 +83,7 @@ const TOOLS: ToolDef[] = [
       const allowed = spawnableAgents(ctx.def, ctx.agent);
       const configs: Args[] = Array.isArray(a.agent_run_configs) ? a.agent_run_configs : fail('agent_run_configs must be a non-empty list');
       if (configs.length === 0 || configs.length > 8) fail('dispatch between 1 and 8 agents per call');
-      const wi = (await ctx.engine.store.workItems.get(ctx.run.workItemId))!;
+      const wi = (await ctx.engine.store.tasks.get(ctx.run.taskId))!;
       const plan = configs.map((c) => {
         const name = c.agent ?? c.agent_identity_uid;
         const target = allowed.find((x) => x.name === name) ?? fail(`agent "${name}" cannot be dispatched by you. Available: ${allowed.map((x) => x.name).join(', ') || '(none)'}`);
@@ -88,7 +93,7 @@ const TOOLS: ToolDef[] = [
       const runs = [];
       for (const p of plan) {
         const child = await ctx.engine._createRun({
-          uid: ctx.run.factoryUid, workItemId: ctx.run.workItemId, agent: p.target, prompt: p.prompt, title: p.label ?? `${p.target.name}: ${wi.title}`,
+          uid: ctx.run.factoryUid, taskId: ctx.run.taskId, agent: p.target, prompt: p.prompt, title: p.label ?? `${p.target.name}: ${wi.title}`,
           parentRunId: ctx.run.id, metadata: p.metadata, source: ctx.run.source, automation: undefined, pins: ctx.run.pins, refs: ctx.run.refs,
         });
         runs.push({ run_id: child.id, agent: p.target.name, name: p.label });
@@ -113,35 +118,35 @@ const TOOLS: ToolDef[] = [
   },
   {
     name: 'get_run', scope: 'all',
-    summary: 'read the state and latest report of a run on this work item',
-    description: 'Returns the state and most recent result of a run that belongs to this work item.',
+    summary: 'read the state and latest report of a run on this task',
+    description: 'Returns the state and most recent result of a run that belongs to this task.',
     inputSchema: obj({ run_id: str('Run ID.') }, ['run_id']),
     async handler(ctx, a) {
       const r = await ctx.engine.store.runs.get(String(a.run_id));
-      if (!r || r.workItemId !== ctx.run.workItemId) fail(`run "${a.run_id}" is not part of this work item`);
+      if (!r || r.taskId !== ctx.run.taskId) fail(`run "${a.run_id}" is not part of this task`);
       return { run_id: r!.id, agent: r!.agentName, state: r!.state, turns: r!.turns, result: r!.result, error: r!.error };
     },
   },
   {
-    name: 'get_work_item', scope: 'all',
-    summary: 'read the work item: stage, runs, open human gates, recorded artifacts',
-    description: 'Returns the current state of the work item you are working on.',
+    name: 'get_task', scope: 'all',
+    summary: 'read the task: stage, runs, open human gates, recorded outputs',
+    description: 'Returns the current state of the task you are working on.',
     inputSchema: obj({}),
     async handler(ctx) {
       const s = ctx.engine.store;
-      const wi = (await s.workItems.get(ctx.run.workItemId))!;
+      const wi = (await s.tasks.get(ctx.run.taskId))!;
       return {
-        id: wi.id, title: wi.title, stage: wi.stage, request: wi.prompt, ticket_ref: wi.ticketRef, ticket_url: wi.ticketUrl,
-        runs: (await s.runs.list({ workItemId: wi.id })).map((r) => ({ run_id: r.id, agent: r.agentName, state: r.state, parent: r.parentRunId, report: r.result?.slice(0, 600) })),
-        waiting_on_human: (await s.attention.list({ workItemId: wi.id, status: 'OPEN' })).map((x) => ({ kind: x.kind, title: x.title })),
-        artifacts: (await s.artifacts.list({ workItemId: wi.id })).map((x) => ({ id: x.id, kind: x.kind, title: x.title, url: x.url, repo: x.repo, branch: x.branch, path: x.path, state: x.state })),
+        uid: wi.id, id: wi.id, title: wi.title, description: wi.description, stage: wi.stage, request: wi.prompt, ticket_ref: wi.ticketRef, ticket_url: wi.ticketUrl,
+        runs: (await s.runs.list({ taskId: wi.id })).map((r) => ({ run_id: r.id, agent: r.agentName, state: r.state, parent: r.parentRunId, report: r.result?.slice(0, 600) })),
+        waiting_on_human: (await s.attention.list({ taskId: wi.id, status: 'OPEN' })).map((x) => ({ kind: x.kind, title: x.title })),
+        artifacts: (await s.artifacts.list({ taskId: wi.id })).map((x) => ({ id: x.id, kind: x.kind, title: x.title, url: x.url, repo: x.repo, branch: x.branch, path: x.path, state: x.state })),
       };
     },
   },
   {
     name: 'report_artifact', scope: 'all',
     summary: 'record a branch, pull request or spec you produced so people can find and review it',
-    description: 'Records an output of your work on the work item. Use kind "branch" for commits on a branch (give repo, branch and the base it forked from), "pull_request" for an opened PR (give url), "spec" for a spec document (give repo, branch and path).',
+    description: 'Records an output of your work on the task. Use kind "branch" for commits on a branch (give repo, branch and the base it forked from), "pull_request" for an opened PR (give url), "spec" for a spec document (give repo, branch and path).',
     inputSchema: obj({
       kind: { type: 'string', enum: ['pull_request', 'branch', 'spec', 'link'] },
       title: str('Short human-readable title.'),
@@ -162,26 +167,38 @@ const TOOLS: ToolDef[] = [
     },
   },
   {
+    name: 'report_pr', scope: 'all',
+    summary: 'record a pull request as soon as it exists, so it shows up as an output of the task',
+    description: 'Records a pull or merge request you opened or adopted. Call it right after the request exists and before labeling it: an event about a pull request that is not yet reported starts a duplicate task instead of continuing yours.',
+    inputSchema: obj({ url: str('HTTPS URL of the pull request.'), branch: str('Its head branch.'), title: str('Title of the pull request.') }, ['url']),
+    async handler(ctx, a) {
+      const url = String(a.url ?? '').trim();
+      if (!/^https?:\/\//.test(url)) fail('url must be the HTTPS URL of the pull request');
+      const art = await ctx.engine._artifact(ctx.run, { kind: 'PULL_REQUEST', title: a.title?.trim() || url, url, branch: a.branch?.trim() || undefined, repo: repoName(ctx.def, undefined) });
+      return { artifact_id: art.id };
+    },
+  },
+  {
     name: 'post_update', scope: 'root',
     summary: 'post a short progress update to the requester without ending your turn',
     description: 'Posts a progress update to the requester\'s thread. Use it to acknowledge new work and when a step takes long.',
     inputSchema: obj({ message: str('The update, written for the requester.') }, ['message']),
     async handler(ctx, a) {
       if (!a.message?.trim()) fail('message is empty');
-      await ctx.engine._say(ctx.run.workItemId, 'agent', ctx.run.agentName, 'update', a.message.trim(), ctx.run.id);
+      await ctx.engine._say(ctx.run.taskId, 'agent', ctx.run.agentName, 'update', a.message.trim(), ctx.run.id);
       return { posted: true };
     },
   },
   {
     name: 'ask_human', scope: 'root',
     summary: 'ask the requester a question and pause until they answer (human gate)',
-    description: 'Asks a person a question. The work item waits; the answer arrives as a new message.',
+    description: 'Asks a person a question. The task waits; the answer arrives as a new message.',
     inputSchema: obj({ question: str('The question, with the context needed to answer it.'), options: { type: 'array', items: { type: 'string' }, description: 'Suggested answers, if the choice is among a few.' } }, ['question']),
     async handler(ctx, a) {
       const q = String(a.question ?? '').trim() || fail('question is empty');
       const first = q.split('\n')[0];
       await ctx.engine._attention(ctx.run, 'QUESTION', first.length > 140 ? `${first.slice(0, 137)}…` : first, q, { options: Array.isArray(a.options) && a.options.length ? a.options.map(String) : undefined });
-      await ctx.engine._say(ctx.run.workItemId, 'agent', ctx.run.agentName, 'question', q, ctx.run.id);
+      await ctx.engine._say(ctx.run.taskId, 'agent', ctx.run.agentName, 'question', q, ctx.run.id);
       return { asked: true, next: END_TURN };
     },
   },
@@ -201,20 +218,20 @@ const TOOLS: ToolDef[] = [
       const artifactIds: string[] = [];
       const links: { label: string; url: string }[] = [];
       if (a.pull_request_url) {
-        artifactIds.push((await ctx.engine._artifact(ctx.run, { kind: 'PULL_REQUEST', title: `Spec: ${a.title}`, url: a.pull_request_url })).id);
+        artifactIds.push((await ctx.engine._artifact(ctx.run, { kind: 'PULL_REQUEST', title: `Spec: ${a.title}`, url: a.pull_request_url, draft: true })).id);
         links.push({ label: 'Draft pull request', url: a.pull_request_url });
       }
       if (a.path) artifactIds.push((await ctx.engine._artifact(ctx.run, { kind: 'SPEC', title: a.title, repo: repoName(ctx.def, a.repo), branch: a.branch, path: a.path })).id);
       await ctx.engine._attention(ctx.run, 'SPEC_REVIEW', a.title.trim(), [a.summary.trim(), a.spec_markdown?.trim()].filter(Boolean).join('\n\n---\n\n'), { links, artifactIds });
       await advance(ctx, 'SPEC');
-      await ctx.engine._say(ctx.run.workItemId, 'agent', ctx.run.agentName, 'question', `Spec ready for your approval: ${a.title.trim()}\n\n${a.summary.trim()}`, ctx.run.id);
+      await ctx.engine._say(ctx.run.taskId, 'agent', ctx.run.agentName, 'question', `Spec ready for your approval: ${a.title.trim()}\n\n${a.summary.trim()}`, ctx.run.id);
       return { submitted: true, next: END_TURN };
     },
   },
   {
     name: 'handoff', scope: 'root',
     summary: 'hand the finished change to a person for review and merge (human gate)',
-    description: 'Presents the finished change with its evidence to a person. The factory never merges; the work item is completed later, when you are told the change landed.',
+    description: 'Presents the finished change with its evidence to a person. The factory never merges; the task stays in REVIEW and is completed later, when you are told the change landed.',
     inputSchema: obj({
       summary: str('What changed, how it was validated, and any review findings that need human judgment.'),
       pull_request_urls: { type: 'array', items: { type: 'string' }, description: 'Pull requests to review.' },
@@ -222,54 +239,163 @@ const TOOLS: ToolDef[] = [
     async handler(ctx, a) {
       const summary = String(a.summary ?? '').trim() || fail('summary is empty');
       for (const url of a.pull_request_urls ?? []) await ctx.engine._artifact(ctx.run, { kind: 'PULL_REQUEST', title: url, url });
-      const arts = (await ctx.engine.store.artifacts.list({ workItemId: ctx.run.workItemId })).filter((x) => x.state === 'OPEN' && (x.kind === 'PULL_REQUEST' || x.kind === 'BRANCH'));
-      const wi = (await ctx.engine.store.workItems.get(ctx.run.workItemId))!;
-      for (const old of (await ctx.engine.store.attention.list({ workItemId: wi.id, status: 'OPEN' })).filter((x) => x.kind === 'PR_REVIEW')) {
+      const arts = (await ctx.engine.store.artifacts.list({ taskId: ctx.run.taskId })).filter((x) => x.state === 'OPEN' && (x.kind === 'PULL_REQUEST' || x.kind === 'BRANCH'));
+      const wi = (await ctx.engine.store.tasks.get(ctx.run.taskId))!;
+      for (const old of (await ctx.engine.store.attention.list({ taskId: wi.id, status: 'OPEN' })).filter((x) => x.kind === 'PR_REVIEW')) {
         ctx.engine.emit({ type: 'attention', item: await ctx.engine.store.attention.update(old.id, { status: 'RESOLVED', resolvedAt: new Date().toISOString(), resolution: { action: 'dismiss', by: 'factory' } }) });
       }
       await ctx.engine._attention(ctx.run, 'PR_REVIEW', `Ready for review: ${wi.title}`, summary, {
         artifactIds: arts.map((x) => x.id), links: arts.filter((x) => x.url).map((x) => ({ label: x.title, url: x.url! })),
       });
-      await advance(ctx, 'HANDOFF');
+      await advance(ctx, 'REVIEW');
       await ctx.engine._say(wi.id, 'agent', ctx.run.agentName, 'handoff', summary, ctx.run.id);
       return { handed_off: true, artifacts: arts.length, next: END_TURN };
     },
   },
   {
-    name: 'update_work_item', scope: 'root',
-    summary: 'set the work item stage, title or summary',
-    description: `Updates the work item. Stages: ${STAGES.join(', ')}. Stages also advance automatically when you dispatch stage agents.`,
-    inputSchema: obj({ stage: { type: 'string', enum: STAGES }, title: str('New title.'), summary: str('One-paragraph summary of the work.') }),
+    name: 'update_task', scope: 'root',
+    summary: 'set the task stage, title or description',
+    description: `Updates the task. Stages: ${STAGES.join(', ')}. Stages also advance automatically when you dispatch stage agents.`,
+    inputSchema: obj({ stage: { type: 'string', enum: STAGES }, title: str('New title.'), description: str('One-paragraph description of the work.'), summary: str('Deprecated name of `description`.') }),
     async handler(ctx, a) {
-      let wi = (await ctx.engine.store.workItems.get(ctx.run.workItemId))!;
+      let wi = (await ctx.engine.store.tasks.get(ctx.run.taskId))!;
       if (a.stage && !STAGES.includes(a.stage)) fail(`unknown stage "${a.stage}"`);
-      if (a.title || a.summary) {
-        wi = await ctx.engine.store.workItems.update(wi.id, { title: a.title?.trim() || wi.title, summary: a.summary?.trim() || wi.summary, updatedAt: new Date().toISOString() });
-        ctx.engine.emit({ type: 'work_item', workItem: wi });
+      const description = (a.description ?? a.summary)?.trim();
+      if (a.title || description) {
+        wi = await ctx.engine.store.tasks.update(wi.id, { title: a.title?.trim() || wi.title, description: description || wi.description, updatedAt: new Date().toISOString() });
+        ctx.engine.emit({ type: 'task', task: wi });
       }
       if (a.stage) wi = await ctx.engine._setStage(wi, a.stage);
       return { stage: wi.stage, title: wi.title };
     },
   },
   {
-    name: 'complete_work_item', scope: 'root',
-    summary: 'close the work item once the change has landed (or the request is fully answered)',
-    description: 'Moves the work item to COMPLETE. Idempotent. Nothing else completes a work item, so call it whenever you close work out.',
-    inputSchema: obj({ summary: str('Final one-paragraph summary.') }),
+    name: 'complete_task', scope: 'root',
+    summary: 'close the task once the change has landed (or the request is fully answered)',
+    description: 'Moves the task to its terminal COMPLETE stage. Idempotent, and it only ever sets COMPLETE. Nothing else completes a task, so call it whenever you close work out.',
+    inputSchema: obj({ run_id: str('Your own run ID.'), summary: str('Final one-paragraph summary.') }),
     async handler(ctx, a) {
-      let wi = (await ctx.engine.store.workItems.get(ctx.run.workItemId))!;
-      if (a.summary?.trim()) wi = await ctx.engine.store.workItems.update(wi.id, { summary: a.summary.trim() });
+      let wi = (await ctx.engine.store.tasks.get(ctx.run.taskId))!;
+      if (a.run_id && a.run_id !== ctx.run.id) fail('run_id must be your own run id');
+      if (a.summary?.trim()) wi = await ctx.engine.store.tasks.update(wi.id, { description: a.summary.trim() });
       wi = await ctx.engine._setStage(wi, 'COMPLETE');
       return { stage: wi.stage };
     },
   },
 ];
-// Definitions written for the upstream platform call this `complete_task`.
-TOOLS.push({ ...TOOLS.find((t) => t.name === 'complete_work_item')!, name: 'complete_task', summary: 'alias of complete_work_item' });
+// Integration-provided tools: as in Warp, agents of a factory with Slack connected can read and
+// post there without a separate Slack MCP server. The app has to be in the channel.
+TOOLS.push(
+  {
+    name: 'slack_read_thread', scope: 'all', needs: 'slack',
+    summary: 'read the messages of a Slack thread the factory\'s app can access',
+    description: 'Returns the messages of a Slack thread, oldest first.',
+    inputSchema: obj({ channel: str('Channel ID, e.g. C0123456789.'), thread_ts: str('Timestamp of the thread\'s first message.') }, ['channel', 'thread_ts']),
+    handler: (ctx, a) => ctx.engine.slack.readThread(ctx.run.factoryUid, String(a.channel), String(a.thread_ts)),
+  },
+  {
+    name: 'slack_read_channel', scope: 'all', needs: 'slack',
+    summary: 'read recent messages of a Slack channel the factory\'s app has joined',
+    description: 'Returns the most recent messages of a Slack channel, newest first.',
+    inputSchema: obj({ channel: str('Channel ID or name.'), limit: { type: 'integer', minimum: 1, maximum: 100 } }, ['channel']),
+    handler: (ctx, a) => ctx.engine.slack.readChannel(ctx.run.factoryUid, String(a.channel), Number(a.limit) || 30),
+  },
+  {
+    name: 'slack_post_message', scope: 'all', needs: 'slack',
+    summary: 'post a message to a Slack channel, or reply in a thread',
+    description: 'Posts a message as the factory\'s Slack app: a new top-level message, or a reply when thread_ts is given. Slack mrkdwn formatting. The app must be a member of the channel.',
+    inputSchema: obj({ channel: str('Channel ID or name.'), text: str('The message.'), thread_ts: str('Reply in this thread instead of posting a new message.') }, ['channel', 'text']),
+    handler: (ctx, a) => ctx.engine.slack.post(ctx.run.factoryUid, String(a.channel), String(a.text ?? ''), a.thread_ts ? String(a.thread_ts) : undefined),
+  },
+);
 
-export function toolsFor(def: Definition, agent: LoadedAgent, run: { parentRunId?: string }): ToolDef[] {
+// Memory shared by the factory's agents.
+TOOLS.push(
+  {
+    name: 'memory_search', scope: 'all',
+    summary: 'search what the factory\'s agents have recorded across earlier tasks',
+    description: 'Returns the memories most relevant to a query, best first.',
+    inputSchema: obj({ query: str('What you want to know.'), limit: { type: 'integer', minimum: 1, maximum: 20 } }, ['query']),
+    async handler(ctx, a) {
+      const hits = await ctx.engine.memory.search(ctx.run.factoryUid, String(a.query ?? ''), Number(a.limit) || 5);
+      return { memories: hits.map((h) => ({ id: h.memory.id, title: h.memory.title, text: h.memory.text, store: h.store, tags: h.memory.tags, recorded_at: h.memory.createdAt, relevance: Math.round(h.score * 100) / 100 })) };
+    },
+  },
+  {
+    name: 'memory_write', scope: 'all',
+    summary: 'record something durable for future tasks (a convention, a pitfall, how to build or test)',
+    description: 'Adds a memory every agent of the factory can recall later. A few self-contained sentences; no details of this one task and never secrets.',
+    inputSchema: obj({ text: str('The memory.'), title: str('A short label.'), tags: { type: 'array', items: { type: 'string' } }, store: str('UID of an attached team store to write to instead of the factory\'s own.') }, ['text']),
+    async handler(ctx, a) {
+      const m = await ctx.engine.memory.write(ctx.run.factoryUid, { text: String(a.text ?? ''), title: a.title, tags: Array.isArray(a.tags) ? a.tags : undefined, storeUid: a.store, runId: ctx.run.id, agent: ctx.run.agentName });
+      return { id: m.id, recorded: true };
+    },
+  },
+);
+
+// The connected issue tracker (Linear or Jira): one set of tools, whichever it is.
+TOOLS.push(
+  {
+    name: 'tracker_get_issue', scope: 'all', needs: 'tracker',
+    summary: 'read an issue from the connected issue tracker (Linear or Jira)',
+    description: 'Returns an issue\'s title, description, status, labels and assignee; for Jira also its comments and the transitions available.',
+    inputSchema: obj({ key: str('Issue key, e.g. ENG-42.') }, ['key']),
+    handler: (ctx, a) => ctx.engine.trackers.getIssue(ctx.run.factoryUid, String(a.key)),
+  },
+  {
+    name: 'tracker_create_issue', scope: 'all', needs: 'tracker',
+    summary: 'create the tracking issue for this work in the connected issue tracker',
+    description: 'Creates an issue and records it as the task\'s ticket when the task has none. Give the Linear team (key or name) or the Jira project key unless the factory is scoped to one.',
+    inputSchema: obj({ title: str('Issue title.'), description: str('Issue description (Markdown for Linear, plain text for Jira).'), team: str('Linear team key or name.'), project: str('Jira project key.'), type: str('Jira issue type; defaults to Task.') }, ['title']),
+    async handler(ctx, a) {
+      const kind = ctx.engine.trackers.tracker(ctx.run.factoryUid)!;
+      const issue = await ctx.engine.trackers.createIssue(ctx.run.factoryUid, { title: String(a.title ?? ''), description: a.description, team: a.team, project: a.project, type: a.type });
+      const task = (await ctx.engine.store.tasks.get(ctx.run.taskId))!;
+      // The task now has a real ticket instead of an ad-hoc reference.
+      if (!task.ticketRef || task.ticketRef.startsWith('adhoc:')) ctx.engine.emit({ type: 'task', task: await ctx.engine.store.tasks.update(task.id, { ticketRef: `${kind}:${issue.key}`, ticketUrl: task.ticketUrl ?? issue.url, updatedAt: new Date().toISOString() }) });
+      await ctx.engine._artifact(ctx.run, { kind: 'LINK', title: `${issue.key}: ${String(a.title).trim()}`, url: issue.url });
+      return issue;
+    },
+  },
+  {
+    name: 'tracker_comment', scope: 'all', needs: 'tracker',
+    summary: 'comment on an issue in the connected issue tracker',
+    description: 'Posts a comment on an issue as the factory.',
+    inputSchema: obj({ key: str('Issue key.'), body: str('The comment.') }, ['key', 'body']),
+    handler: (ctx, a) => ctx.engine.trackers.comment(ctx.run.factoryUid, String(a.key), String(a.body ?? '')),
+  },
+  {
+    name: 'tracker_set_status', scope: 'all', needs: 'tracker',
+    summary: 'move an issue to another status in the connected issue tracker',
+    description: 'Moves an issue to the named workflow state (Linear) or through the transition with that name (Jira).',
+    inputSchema: obj({ key: str('Issue key.'), status: str('Target status, e.g. "In Progress" or "Done".') }, ['key', 'status']),
+    handler: (ctx, a) => ctx.engine.trackers.setStatus(ctx.run.factoryUid, String(a.key), String(a.status ?? '')),
+  },
+  {
+    name: 'tracker_link', scope: 'all', needs: 'tracker',
+    summary: 'attach a pull request or other link to an issue in the connected issue tracker',
+    description: 'Attaches a link to an issue, so the pull request or spec is reachable from the ticket.',
+    inputSchema: obj({ key: str('Issue key.'), url: str('The link.'), title: str('What it is.') }, ['key', 'url']),
+    handler: (ctx, a) => ctx.engine.trackers.link(ctx.run.factoryUid, String(a.key), String(a.url), String(a.title ?? a.url)),
+  },
+);
+
+// Names used before work items were called tasks; definitions written then keep working.
+const ALIASES: Record<string, string> = { get_work_item: 'get_task', update_work_item: 'update_task', complete_work_item: 'complete_task' };
+
+export function toolsFor(def: Definition, agent: LoadedAgent, run: { parentRunId?: string }, caps: Set<string> = new Set()): ToolDef[] {
   const canSpawn = spawnableAgents(def, agent).length > 0;
-  return TOOLS.filter((t) => t.scope === 'all' || (t.scope === 'root' && !run.parentRunId) || (t.scope === 'spawn' && canSpawn));
+  return TOOLS.filter((t) => (!t.needs || caps.has(t.needs)) && (t.scope === 'all' || (t.scope === 'root' && !run.parentRunId) || (t.scope === 'spawn' && canSpawn)));
+}
+
+/** `toolsFor` plus the deprecated aliases, which are callable but not advertised in the system prompt. */
+export function callableTools(def: Definition, agent: LoadedAgent, run: { parentRunId?: string }, caps: Set<string> = new Set()): ToolDef[] {
+  const tools = toolsFor(def, agent, run, caps);
+  const aliases = Object.entries(ALIASES).flatMap(([alias, name]) => {
+    const t = tools.find((x) => x.name === name);
+    return t ? [{ ...t, name: alias, summary: `deprecated alias of ${name}`, description: `Deprecated alias of \`${name}\`. ${t.description}` }] : [];
+  });
+  return [...tools, ...aliases];
 }
 
 /** Executes a factory tool on behalf of a run. Throws with a message the agent can act on. */
@@ -277,9 +403,9 @@ export function callTool(engine: Engine, run: RunRecord, name: string, args: Arg
   return engine.lock(async () => {
     const fresh = await engine.store.runs.get(run.id);
     if (!fresh || fresh.state === 'CANCELLED') throw new Error('this run was cancelled; stop working');
-    const def = engine.def(fresh.factoryUid);
+    const def = engine.defFor(fresh);
     const agent = agentFor(def, fresh.agentName) ?? fail(`agent "${fresh.agentName}" no longer exists`);
-    const tool = toolsFor(def, agent, fresh).find((t) => t.name === name) ?? fail(`tool "${name}" is not available to this run`);
+    const tool = callableTools(def, agent, fresh, engine.capabilities(fresh.factoryUid)).find((t) => t.name === name) ?? fail(`tool "${name}" is not available to this run`);
     return tool.handler({ engine, run: fresh, def, agent }, args ?? {});
   });
 }

@@ -113,7 +113,7 @@ class LiveStore {
     }
     let source: EventSource;
     try {
-      source = new EventSource(buildUrl('/events', { token: auth.getKey() }));
+      source = new EventSource(buildUrl('/app/events', { token: auth.getKey() }));
     } catch {
       this.setStatus('offline');
       return;

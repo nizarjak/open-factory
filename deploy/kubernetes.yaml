@@ -1,0 +1,106 @@
+# A control plane and a worker in one cluster, with every agent turn in a pod of its own.
+# Not yet applied to a cluster: see ROADMAP "Still unverified". Before using it:
+#   - build and push the image (the Dockerfile at the repository root) and set it below;
+#   - create the secrets: `kubectl -n factory create secret generic factory
+#       --from-literal=api-key=… --from-literal=worker-token=… --from-literal=database-url=postgres://…
+#       --from-literal=anthropic-api-key=…`;
+#   - give the claims a storage class that supports ReadWriteMany for `factory-worker-data`.
+apiVersion: v1
+kind: Namespace
+metadata: { name: factory }
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: factory-server-data, namespace: factory }
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: { requests: { storage: 10Gi } }
+---
+# Workspaces. The worker and the pods it starts mount this at the same path.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: factory-worker-data, namespace: factory }
+spec:
+  accessModes: [ReadWriteMany]
+  resources: { requests: { storage: 50Gi } }
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: factory-worker, namespace: factory }
+---
+# What `kubectl run --rm -i` and `kubectl delete pod` need, in this namespace only.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: factory-worker, namespace: factory }
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [create, get, list, watch, delete]
+  - apiGroups: [""]
+    resources: [pods/attach, pods/log]
+    verbs: [create, get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: factory-worker, namespace: factory }
+subjects: [{ kind: ServiceAccount, name: factory-worker, namespace: factory }]
+roleRef: { kind: Role, name: factory-worker, apiGroup: rbac.authorization.k8s.io }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: factory-server, namespace: factory }
+spec:
+  replicas: 1                      # one control plane; workers are what scale
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: factory-server } }
+  template:
+    metadata: { labels: { app: factory-server } }
+    spec:
+      containers:
+        - name: server
+          image: REGISTRY/warp-factories:TAG
+          args: [serve]
+          ports: [{ containerPort: 4400 }]
+          env:
+            - { name: WF_EMBEDDED_WORKER, value: "false" }
+            - { name: WF_PUBLIC_URL, value: "http://factory-server.factory.svc:4400" }   # agents call back on this; use your ingress URL for links people open
+            - { name: WF_API_KEY, valueFrom: { secretKeyRef: { name: factory, key: api-key } } }
+            - { name: WF_WORKER_TOKEN, valueFrom: { secretKeyRef: { name: factory, key: worker-token } } }
+            - { name: WF_DATABASE_URL, valueFrom: { secretKeyRef: { name: factory, key: database-url } } }
+          volumeMounts: [{ name: data, mountPath: /data }]
+      volumes:
+        - { name: data, persistentVolumeClaim: { claimName: factory-server-data } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: factory-server, namespace: factory }
+spec:
+  selector: { app: factory-server }
+  ports: [{ port: 4400, targetPort: 4400 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: factory-worker, namespace: factory }
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: factory-worker } }
+  template:
+    metadata: { labels: { app: factory-worker } }
+    spec:
+      serviceAccountName: factory-worker
+      containers:
+        - name: worker
+          # This image also needs `kubectl` on its PATH.
+          image: REGISTRY/warp-factories:TAG
+          args: [worker, --server, "http://factory-server.factory.svc:4400"]
+          env:
+            - { name: WF_WORKER_BACKEND, value: kubernetes }
+            - { name: WF_K8S_NAMESPACE, value: factory }
+            - { name: WF_K8S_DATA_CLAIM, value: factory-worker-data }
+            - { name: WF_K8S_IMAGE, value: REGISTRY/warp-factories:TAG }
+            - { name: WF_POD_IP, valueFrom: { fieldRef: { fieldPath: status.podIP } } }   # task pods reach the worker's egress proxy here
+            - { name: WF_WORKER_TOKEN, valueFrom: { secretKeyRef: { name: factory, key: worker-token } } }
+            - { name: ANTHROPIC_API_KEY, valueFrom: { secretKeyRef: { name: factory, key: anthropic-api-key } } }
+          volumeMounts: [{ name: data, mountPath: /data }]
+      volumes:
+        - { name: data, persistentVolumeClaim: { claimName: factory-worker-data } }

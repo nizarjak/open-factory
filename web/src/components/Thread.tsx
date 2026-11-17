@@ -1,4 +1,4 @@
-/** The human-facing conversation of a work item. */
+/** The human-facing conversation of a task. */
 import { useMemo } from 'react';
 import { Link } from 'react-router-dom';
 import type { ThreadMessage } from '../types';
@@ -28,8 +28,8 @@ function Message({ message }: { message: ThreadMessage }) {
         <span className="msg__author">{message.author || (message.role === 'human' ? 'You' : 'Agent')}</span>
         {kindLabel && <span className={`msg__kind msg__kind--${message.kind}`}>{kindLabel}</span>}
         <TimeAgo ts={message.ts} />
-        {message.runId && (
-          <Link className="msg__run" to={`/runs/${encodeURIComponent(message.runId)}`}>
+        {message.run_id && (
+          <Link className="msg__run" to={`/runs/${encodeURIComponent(message.run_id)}`}>
             view run
           </Link>
         )}

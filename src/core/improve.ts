@@ -10,15 +10,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import YAML from 'yaml';
 import { resolveHarness, resolveModel } from '../config.js';
-import { type Definition, type LoadedBenchmarkSuite, type LoadedScorer, SELF_IMPROVEMENT_AGENT, foremanOf, splitFrontmatter } from '../definition/load.js';
+import { harnessForCustom, resolveInference } from './inference.js';
+import type { JudgeJob, JudgeResult } from './job.js';
+import { type Definition, type LoadedBenchmarkSuite, type LoadedScorer, SELF_IMPROVEMENT_AGENT, foremanOf, spawnableAgents } from '../definition/load.js';
 import { agentFor } from './agents.js';
 import { ApiError, type Engine, KNOWN_HARNESSES } from './engine.js';
-import { workItemBranch } from './prompts.js';
+import { taskBranch } from './prompts.js';
 import { type BenchmarkRecord, type RunRecord, type ScoreRecord, type ScorerSpec, type TrialRecord, newId, now } from './store.js';
+import { mintUid, resourceUid } from './uid.js';
 import {
   type BenchmarkConfiguration, type BenchmarkProgress, type BenchmarkResults, type BenchmarkRun, type BenchmarkRunDetail, type BenchmarkSuiteView,
   type BenchmarkTaskRequest, type BenchmarkTrial, CORRECTNESS_SCORER, type LaunchBenchmarkRunRequest, type ScorerRequest, type ScoringDispatchResult,
-  type SelfImprovementRun, type SelfImprovementStatus, type TrialScoring,
+  type Principal, type SelfImprovementRun, type SelfImprovementStatus, type TrialScoring,
 } from './types.js';
 
 const slugify = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'item';
@@ -45,12 +48,19 @@ export class Improve {
     return resolveModel(this.e.cfg, model ?? def.factory.scorerDefaults?.model ?? this.e.cfg.harness.judgeModel).model;
   }
 
+  /** UID of a scorer by name. The managed Correctness scorer has one too, so benchmark results can refer to it. */
+  scorerUid(factoryUid: string, name: string, kind: ScorerSpec['kind'] = 'user'): string {
+    return resourceUid(factoryUid, 'scorer', kind === 'benchmark_task_correctness' ? '__correctness__' : name);
+  }
+
   spec(def: Definition, s: LoadedScorer, agentName?: string): ScorerSpec {
     const entry = (s.doc.agents ?? []).find((a) => (typeof a === 'string' ? a : a.name) === agentName);
     return {
       name: s.name, kind: 'user', rubric: s.rubric, labels: s.doc.labels, passingScore: s.doc.passingScore, model: this.judgeModel(def, s.doc.model),
       // `scope_mode: task` judges the whole run tree of a work item.
       includeDescendants: s.doc.scope_mode === 'task' || (typeof entry === 'object' && !!entry.includeDescendants),
+      // A scorer that declares secrets or MCP servers judges as an agent that can use them.
+      agent: s.doc.secrets?.length || Object.keys(s.doc.mcpServers ?? {}).length ? { secrets: s.doc.secrets ?? [], mcpServers: s.doc.mcpServers ?? {}, runner: s.doc.runner ?? def.factory.scorerDefaults?.runner ?? undefined } : undefined,
     };
   }
 
@@ -114,16 +124,16 @@ export class Improve {
     return `---\n${YAML.stringify(front)}---\n${r.rubric.trim()}\n`;
   }
 
-  createScorer(uid: string, r: ScorerRequest) {
+  createScorer(uid: string, r: ScorerRequest, by?: Principal) {
     if (!r.name?.trim() || !r.rubric?.trim()) bad('`name` and `rubric` are required');
     const def = this.e.def(uid);
     if (def.scorers.some((s) => s.name === r.name.trim())) throw new ApiError(409, 'conflict', `a scorer named "${r.name.trim()}" already exists`);
     let slug = slugify(r.name);
     while (def.scorers.some((s) => s.slug === slug)) slug += '-2';
-    return this.e.saveFiles(uid, [{ path: `scorers/${slug}/scorer.md`, content: this.scorerFile(r) }]);
+    return this.e.saveFiles(uid, [{ path: `scorers/${slug}/scorer.md`, content: this.scorerFile(r) }], [], { by, message: `Add scorer "${r.name.trim()}"` });
   }
 
-  patchScorer(uid: string, name: string, patch: Partial<ScorerRequest>) {
+  patchScorer(uid: string, name: string, patch: Partial<ScorerRequest>, by?: Principal) {
     const s = this.e.def(uid).scorers.find((x) => x.name === name) ?? missing(`scorer "${name}"`);
     const cur: ScorerRequest = {
       name: s.name, description: s.doc.description, scopeMode: s.doc.scope_mode === 'task' ? 'task' : 'selected_agents',
@@ -131,14 +141,14 @@ export class Improve {
       passingScore: s.doc.passingScore, samplingRate: s.doc.samplingRate, model: s.doc.model, selfImprovement: s.doc.selfImprovement,
     };
     if (Object.keys(patch).length === 0) bad('provide at least one field to update');
-    return this.e.saveFiles(uid, [{ path: s.file, content: this.scorerFile({ ...cur, ...patch }) }]);
+    return this.e.saveFiles(uid, [{ path: s.file, content: this.scorerFile({ ...cur, ...patch }) }], [], { by, message: `Update scorer "${name}"` });
   }
 
   /** Permanently deletes a scorer along with its scores. */
-  async deleteScorer(uid: string, name: string) {
+  async deleteScorer(uid: string, name: string, by?: Principal) {
     const s = this.e.def(uid).scorers.find((x) => x.name === name) ?? missing(`scorer "${name}"`);
     for (const score of await this.e.store.scores.list({ factoryUid: uid, scorer: name })) if (!score.benchmarkRunId) await this.e.store.scores.delete(score.id);
-    return this.e.saveFiles(uid, [], this.e.listFiles(uid).filter((f) => f.path.startsWith(`scorers/${s.slug}/`)).map((f) => f.path));
+    return this.e.saveFiles(uid, [], this.e.listFiles(uid).filter((f) => f.path.startsWith(`scorers/${s.slug}/`)).map((f) => f.path), { by, message: `Delete scorer "${name}"` });
   }
 
   // ================================================================ benchmark suites
@@ -175,29 +185,44 @@ export class Improve {
     return out;
   }
 
-  createSuite(uid: string, r: { name: string; description?: string; agent?: string; scopeMode?: string }): BenchmarkSuiteView {
+  /** `slug` is the suite's UID, chosen by the caller as in Warp's API; it defaults to one derived from the name. */
+  createSuite(uid: string, r: { name: string; description?: string; agent?: string; scopeMode?: string; slug?: string }, by?: Principal): BenchmarkSuiteView {
     if (!r.name?.trim()) bad('`name` is required');
     const def = this.e.def(uid);
-    let slug = slugify(r.name);
+    let slug = r.slug?.trim() || slugify(r.name);
+    if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(slug)) bad('`uid` must be lowercase letters, digits and dashes');
+    if (r.slug && def.benchmarks.some((s) => s.slug === slug)) throw new ApiError(409, 'conflict', `a benchmark suite with uid "${slug}" already exists`);
     while (def.benchmarks.some((s) => s.slug === slug)) slug += '-2';
     const doc: Record<string, unknown> = { name: r.name.trim(), description: r.description?.trim() || undefined };
     if (r.scopeMode === 'task') doc.scope_mode = 'task';
     else doc.agent = r.agent ?? bad('choose the `agent` to evaluate, or set scopeMode to `task`');
     doc.tasks = [];
-    this.e.saveFiles(uid, [{ path: `benchmarks/${slug}/suite.yaml`, content: YAML.stringify(doc) }]);
+    this.e.saveFiles(uid, [{ path: `benchmarks/${slug}/suite.yaml`, content: YAML.stringify(doc) }], [], { by, message: `Add benchmark suite "${r.name.trim()}"` });
     return this.suiteView(uid, this.suite(uid, slug));
   }
 
-  private editSuite(uid: string, slug: string, edit: (doc: Record<string, any>) => void, extra: { path: string; content: string }[] = [], deleted: string[] = []) {
+  /** Agents reachable from `agent` through `spawnableBy`, at any depth. */
+  descendants(uid: string, agent: string): string[] {
+    const def = this.e.def(uid);
+    const seen = new Set<string>();
+    const walk = (name: string) => {
+      const a = def.agents.find((x) => x.name === name);
+      for (const child of a ? spawnableAgents(def, a) : []) if (!seen.has(child.name) && child.name !== agent) { seen.add(child.name); walk(child.name); }
+    };
+    walk(agent);
+    return [...seen];
+  }
+
+  private editSuite(uid: string, slug: string, edit: (doc: Record<string, any>) => void, extra: { path: string; content: string }[] = [], deleted: string[] = [], o: { by?: Principal; message?: string } = {}) {
     const su = this.suite(uid, slug);
     const file = this.e.listFiles(uid).find((f) => f.path === su.file)!;
     const doc = (YAML.parse(file.content) ?? {}) as Record<string, any>;
     edit(doc);
-    this.e.saveFiles(uid, [{ path: su.file, content: YAML.stringify(doc) }, ...extra], deleted);
+    this.e.saveFiles(uid, [{ path: su.file, content: YAML.stringify(doc) }, ...extra], deleted, { by: o.by, message: o.message ?? `Update benchmark suite "${slug}"` });
     return this.suiteView(uid, this.suite(uid, slug));
   }
 
-  patchSuite(uid: string, slug: string, p: { name?: string; description?: string; correctnessModel?: string | null }) {
+  patchSuite(uid: string, slug: string, p: { name?: string; description?: string; correctnessModel?: string | null }, by?: Principal) {
     return this.editSuite(uid, slug, (doc) => {
       if (p.name !== undefined) doc.name = p.name.trim() || bad('`name` cannot be empty');
       if (p.description !== undefined) doc.description = p.description.trim() || undefined;
@@ -208,16 +233,16 @@ export class Improve {
           if (!Object.keys(doc.correctnessScorer).length) delete doc.correctnessScorer;
         }
       }
-    });
+    }, [], [], { by });
   }
 
   /** Removes the suite's files. Past runs stay readable. */
-  deleteSuite(uid: string, slug: string) {
+  deleteSuite(uid: string, slug: string, by?: Principal) {
     this.suite(uid, slug);
-    this.e.saveFiles(uid, [], this.e.listFiles(uid).filter((f) => f.path.startsWith(`benchmarks/${slug}/`)).map((f) => f.path));
+    this.e.saveFiles(uid, [], this.e.listFiles(uid).filter((f) => f.path.startsWith(`benchmarks/${slug}/`)).map((f) => f.path), { by, message: `Delete benchmark suite "${slug}"` });
   }
 
-  async addTask(uid: string, slug: string, r: BenchmarkTaskRequest): Promise<BenchmarkSuiteView> {
+  async addTask(uid: string, slug: string, r: BenchmarkTaskRequest, by?: Principal): Promise<BenchmarkSuiteView> {
     const su = this.suite(uid, slug);
     for (const k of ['title', 'prompt', 'successCriteria'] as const) if (!r[k]?.trim()) bad(`\`${k}\` is required`);
     // Adding the exact same task twice returns the existing one; reusing a title with other content is a conflict.
@@ -233,16 +258,16 @@ export class Improve {
       const run = (await this.e.store.runs.get(r.sourceRunId)) ?? bad(`source run "${r.sourceRunId}" does not exist`);
       // Reproduce the run's starting state when this server still has its workspace.
       const refs = this.e.def(uid).factory.repositories.flatMap((repo) => {
-        const base = path.join(this.e.cfg.dataDir, 'workspaces', run.workItemId, '.factory', `base-${repo.name}`);
+        const base = path.join(this.e.cfg.dataDir, 'workspaces', run.taskId, '.factory', `base-${repo.name}`);
         const sha = fs.existsSync(base) ? fs.readFileSync(base, 'utf8').trim() : '';
         return /^[0-9a-f]{40}$/.test(sha) ? [`github.com:${repo.owner}/${repo.name}@${sha}`] : [];
       });
       if (refs.length) doc.startingRepoRefs = refs;
     }
-    return this.editSuite(uid, slug, (s) => { s.tasks = [...(s.tasks ?? []), task]; }, [{ path: `benchmarks/${slug}/tasks/${task}.yaml`, content: YAML.stringify(doc) }]);
+    return this.editSuite(uid, slug, (s) => { s.tasks = [...(s.tasks ?? []), task]; }, [{ path: `benchmarks/${slug}/tasks/${task}.yaml`, content: YAML.stringify(doc) }], [], { by, message: `Add benchmark task "${r.title.trim()}"` });
   }
 
-  patchTask(uid: string, slug: string, task: string, p: Partial<BenchmarkTaskRequest>) {
+  patchTask(uid: string, slug: string, task: string, p: Partial<BenchmarkTaskRequest>, by?: Principal) {
     const t = this.suite(uid, slug).tasks.find((x) => x.slug === task) ?? missing(`task "${task}"`);
     const doc = YAML.parse(this.e.listFiles(uid).find((f) => f.path === t.file)!.content) as Record<string, unknown>;
     for (const k of ['title', 'prompt', 'successCriteria'] as const) {
@@ -251,19 +276,19 @@ export class Improve {
     }
     if (p.sourceRunId !== undefined) doc.sourceRunId = p.sourceRunId || undefined;
     if (p.tags !== undefined) doc.tags = p.tags.length ? p.tags : undefined;
-    this.e.saveFiles(uid, [{ path: t.file, content: YAML.stringify(doc) }]);
+    this.e.saveFiles(uid, [{ path: t.file, content: YAML.stringify(doc) }], [], { by, message: `Update benchmark task "${task}"` });
     return this.suiteView(uid, this.suite(uid, slug));
   }
 
-  deleteTask(uid: string, slug: string, task: string) {
+  deleteTask(uid: string, slug: string, task: string, by?: Principal) {
     const t = this.suite(uid, slug).tasks.find((x) => x.slug === task) ?? missing(`task "${task}"`);
-    return this.editSuite(uid, slug, (s) => { s.tasks = (s.tasks ?? []).filter((x: string) => x !== task); }, [], [t.file]);
+    return this.editSuite(uid, slug, (s) => { s.tasks = (s.tasks ?? []).filter((x: string) => x !== task); }, [], [t.file], { by, message: `Delete benchmark task "${task}"` });
   }
 
   // ================================================================ benchmark runs
 
   /** Each call creates a new run; launch is deliberately not idempotent. */
-  launch(uid: string, slug: string, r: LaunchBenchmarkRunRequest): Promise<BenchmarkRun> {
+  launch(uid: string, slug: string, r: LaunchBenchmarkRunRequest, by?: Principal): Promise<BenchmarkRun> {
     return this.e.lock(async () => {
       const def = this.e.def(uid);
       const su = this.suite(uid, slug);
@@ -300,11 +325,13 @@ export class Improve {
       const ts = now();
       const bench = await this.e.store.benchmarks.insert({
         id: newId('bench'), factoryUid: uid, suite: su.slug, suiteName: su.doc.name, displayName: r.displayName?.trim() || undefined, agent: agent.name, state: 'PENDING',
+        scopeMode: view.scopeMode, createdBy: by ?? this.e.owner,
         configurations: configurations.map((c) => ({ ...c, agents: c.agents ?? [] })), repetitionCount,
         scorerSelection: { mode: selected ? 'selected' : 'all_applicable', scorers: userScorers.map((s) => s.name) },
         scorerSpecs: userScorers.map((s) => ({ ...this.spec(def, s, agent.name), agents: [], task: s.doc.scope_mode === 'task' })),
         correctnessModel: this.judgeModel(def, su.doc.correctnessScorer?.model),
         tasks: tasks.map((t) => ({ slug: t.slug, title: t.doc.title, prompt: t.doc.prompt, successCriteria: t.doc.successCriteria, tags: t.doc.tags ?? [] })),
+        references: Object.fromEntries(tasks.flatMap((t) => (t.doc.referencePr ? [[t.slug, t.doc.referencePr]] : []))),
         createdAt: ts,
       });
 
@@ -314,13 +341,13 @@ export class Improve {
         if (c.model) pins[agent.name] = { harness: c.harness, model: c.model, effort: c.effort };
         for (const t of tasks) {
           for (let rep = 0; rep < repetitionCount; rep++) {
-            const workItemId = newId('wi');
+            const taskId = mintUid();
             const trialId = newId('trial');
             const title = `${t.doc.title} · ${c.name}${repetitionCount > 1 ? ` · #${rep + 1}` : ''}`;
             const source = { kind: 'benchmark' as const, ref: bench.id };
-            const run = await this.e._createRun({ uid, workItemId, agent, prompt: t.doc.prompt, title, source, pins, refs: t.refs, trialId });
-            await this.e.store.workItems.insert({ id: workItemId, factoryUid: uid, title, prompt: t.doc.prompt, stage: 'INTAKE', source, rootRunId: run.id, createdAt: ts, updatedAt: ts });
-            await this.e.store.trials.insert({ id: trialId, benchmarkRunId: bench.id, factoryUid: uid, configuration: c.name, task: t.slug, taskTitle: t.doc.title, repetitionIndex: rep, runId: run.id, workItemId, state: 'PENDING' });
+            const run = await this.e._createRun({ uid, taskId, agent, prompt: t.doc.prompt, title, source, pins, refs: t.refs, trialId, by });
+            await this.e.store.tasks.insert({ id: taskId, factoryUid: uid, title, prompt: t.doc.prompt, stage: 'TRIAGE', source, conversationId: run.conversationId, runId: run.id, rootRunId: run.id, createdAt: ts, updatedAt: ts });
+            await this.e.store.trials.insert({ id: trialId, benchmarkRunId: bench.id, factoryUid: uid, configuration: c.name, task: t.slug, taskTitle: t.doc.title, repetitionIndex: rep, runId: run.id, taskId, state: 'PENDING' });
           }
         }
       }
@@ -363,11 +390,10 @@ export class Improve {
     if (run.state === 'SUCCEEDED') state = 'SUCCEEDED';
     else if (run.state === 'FAILED') state = 'FAILED';
     else if (run.state === 'CANCELLED') state = 'CANCELLED';
-    else if (run.state === 'WAITING') {
+    else if (run.state === 'BLOCKED') {
       // Stopped at a human gate with nothing else in flight: the trial is blocked, and stays that way.
-      const active = await this.e.store.runs.list({ parentRunId: run.id, state: ['QUEUED', 'INPROGRESS', 'WAITING'] });
-      const gates = await this.e.store.attention.list({ runId: run.id, status: 'OPEN' });
-      if (active.length === 0 && gates.length > 0) state = 'BLOCKED';
+      const active = await this.e.store.runs.list({ parentRunId: run.id, state: ['QUEUED', 'INPROGRESS', 'WAITING', 'BLOCKED'] });
+      if (active.length === 0) state = 'BLOCKED';
     }
     if (!state) {
       if (trial.state === 'PENDING') {
@@ -377,19 +403,44 @@ export class Improve {
       }
       return;
     }
+    // A trial that failed is run again from the start, in a workspace of its own, before it counts as failed.
+    const earlier = trial.attempts ?? [];
+    if (state === 'FAILED' && earlier.length + 1 < this.e.cfg.benchmarks.maxAttempts && !RUN_DONE.includes(bench.state)) {
+      const agent = this.e.factory(bench.factoryUid).definition?.agents.find((a) => a.name === bench.agent);
+      if (agent) {
+        const taskId = mintUid();
+        const ts = now();
+        const next = await this.e._createRun({ uid: bench.factoryUid, taskId, agent, prompt: run.prompt, title: run.title, source: run.source, pins: run.pins, refs: run.refs, trialId: trial.id, by: run.createdBy });
+        await this.e.store.tasks.insert({ id: taskId, factoryUid: bench.factoryUid, title: run.title, prompt: run.prompt, stage: 'TRIAGE', source: run.source, conversationId: next.conversationId, runId: next.id, rootRunId: next.id, createdAt: ts, updatedAt: ts });
+        await this.e.store.trials.update(trial.id, { runId: next.id, taskId, state: 'PENDING', attempts: [...earlier, { runId: run.id, taskId: run.taskId, error: run.error }] });
+        this.e.emit({ type: 'benchmark', factoryUid: bench.factoryUid, benchmarkRunId: bench.id });
+        return;
+      }
+    }
     const wallTimeS = run.startedAt ? (Date.parse(run.endedAt ?? now()) - Date.parse(run.startedAt)) / 1000 : undefined;
     await this.e.store.trials.update(trial.id, { state, wallTimeS, error: run.error, scoringStarted: true });
     // Failed and cancelled trials are not scoreable; a blocked trial's evidence still is.
     if ((state === 'SUCCEEDED' || state === 'BLOCKED') && !RUN_DONE.includes(bench.state)) {
       const task = bench.tasks.find((t) => t.slug === trial.task)!;
       const extra = { benchmarkRunId: bench.id, trialId: trial.id, trigger: 'benchmark' as const };
-      await this.queueScore(run, correctnessSpec(task, bench.correctnessModel), extra);
+      // Every scorer sees the task's reference pull request; the agent that did the trial never does.
+      const reference = await this.reference(bench.references?.[trial.task]);
+      const withRef = (spec: ScorerSpec): ScorerSpec => (reference ? { ...spec, rubric: `${spec.rubric}\n\n${reference}` } : spec);
+      await this.queueScore(run, withRef(correctnessSpec(task, bench.correctnessModel)), extra);
       for (const s of bench.scorerSpecs) {
         const { agents: _a, task: _t, ...spec } = s;
-        await this.queueScore(run, spec, extra);
+        await this.queueScore(run, withRef(spec), extra);
       }
     }
     await this.check(bench.id);
+  }
+
+  /** What a judge is told about a task's reference pull request: its changes when they can be fetched, else its address. */
+  private async reference(url: string | undefined): Promise<string | undefined> {
+    if (!url) return undefined;
+    const m = /github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)/.exec(url);
+    const patch = m ? await this.e.github.client.pullPatch(m[1], Number(m[2])).catch(() => undefined) : undefined;
+    return `### Reference pull request\n${url}\nThis is work a person previously accepted for the same task. Use it as a guideline for what a good result looks like; a trial does not have to match it to be right.${patch ? `\n\n\`\`\`diff\n${patch.slice(0, 40_000)}\n\`\`\`` : ''}`;
   }
 
   /** Called when a judge finishes a score that belongs to a benchmark. */
@@ -411,7 +462,8 @@ export class Improve {
       const allFailed = trials.every((t) => t.state === 'FAILED');
       patch = allFailed
         ? { state: 'FAILED', completedAt: now(), incompleteReason: 'Every trial failed before it could be scored.' }
-        : { state: 'COMPLETED', completedAt: now() };
+        // A finished run gets a written summary, produced by the judge model.
+        : { state: 'COMPLETED', completedAt: now(), narrative: { state: 'PENDING' } };
     } else if (!executing && bench.state !== 'SCORING') patch = { state: 'SCORING' };
     else if (executing && bench.state === 'PENDING' && trials.some((t) => t.state !== 'PENDING')) patch = { state: 'RUNNING', startedAt: now() };
     if (patch) {
@@ -428,10 +480,11 @@ export class Improve {
     for (const t of await this.e.store.trials.list({ benchmarkRunId: id })) {
       const run = await this.e.store.runs.get(t.runId);
       if (run) await this.e._cancel(run, false);
-      this.e.cleanups.push({
-        kind: 'cleanup', workItemId: t.workItemId, branch: workItemBranch(t.workItemId),
-        repositories: (def?.factory.repositories ?? []).map((r) => ({ owner: r.owner, name: r.name, ...this.e.cfg.repositories[`${r.owner}/${r.name}`] })),
-      });
+      for (const taskId of [t.taskId, ...(t.attempts ?? []).map((a) => a.taskId)])
+        this.e.cleanups.push({
+          kind: 'cleanup', workspaceId: taskId, branch: taskBranch(taskId),
+          repositories: (def?.factory.repositories ?? []).map((r) => ({ owner: r.owner, name: r.name, ...this.e.cfg.repositories[`${r.owner}/${r.name}`] })),
+        });
     }
   }
 
@@ -440,9 +493,9 @@ export class Improve {
     const scores = await this.e.store.scores.list({ benchmarkRunId: b.id });
     const scoreable = trials.filter((t) => t.state === 'SUCCEEDED' || t.state === 'BLOCKED').length;
     const perTrial = 1 + b.scorerSpecs.length;
-    const { scorerSpecs, correctnessModel: _m, incompleteReason: _i, ...rest } = b;
+    const { scorerSpecs, correctnessModel: _m, incompleteReason: _i, references: _r, ...rest } = b;
     return {
-      ...rest,
+      ...rest, scopeMode: b.scopeMode ?? 'agent',
       scorers: [{ name: CORRECTNESS_SCORER, kind: 'benchmark_task_correctness', labels: ['correct', 'incorrect'] }, ...scorerSpecs.map((s) => ({ name: s.name, kind: s.kind, labels: s.labels.map((l) => l.value) }))],
       execution: progress(trials, b.tasks.length * b.configurations.length * b.repetitionCount),
       scoring: {
@@ -463,7 +516,7 @@ export class Improve {
     const out: BenchmarkTrial[] = [];
     const names = [CORRECTNESS_SCORER, ...b.scorerSpecs.map((s) => s.name)];
     for (const t of await this.e.store.trials.list({ benchmarkRunId: b.id })) {
-      const runs = await this.e.store.runs.list({ workItemId: t.workItemId });
+      const runs = await this.e.store.runs.list({ taskId: t.taskId });
       const scores = await this.e.store.scores.list({ trialId: t.id });
       const scoring: TrialScoring[] = names.map((scorer) => {
         const s = scores.find((x) => x.scorer === scorer);
@@ -476,7 +529,7 @@ export class Improve {
       const judgingUsd = scores.reduce((a, s) => a + (s.costUsd ?? 0), 0);
       out.push({
         id: t.id, benchmarkRunId: t.benchmarkRunId, factoryUid: t.factoryUid, configuration: t.configuration, task: t.task, taskTitle: t.taskTitle,
-        repetitionIndex: t.repetitionIndex, runId: t.runId, workItemId: t.workItemId, state: t.state, error: t.error, scoring, agentRuns: runs.length,
+        repetitionIndex: t.repetitionIndex, runId: t.runId, taskId: t.taskId, state: t.state, error: t.error, attempts: t.attempts ?? [], scoring, agentRuns: runs.length,
         wallTimeS: t.wallTimeS, inputTokens: runs.reduce((a, r) => a + r.inputTokens, 0), outputTokens: runs.reduce((a, r) => a + r.outputTokens, 0),
         spend: { executionUsd, judgingUsd, combinedUsd: executionUsd + judgingUsd }, diff: t.diff,
       });
@@ -488,6 +541,30 @@ export class Improve {
     const b = await this.bench(uid, id);
     const [run, trials] = [await this.runView(b), await this.trialViews(b)];
     return { run, trials, results: computeResults(run, trials, b.incompleteReason) };
+  }
+
+  /** The next finished benchmark run waiting for its written summary, claimed for writing. */
+  async claimNarrative(): Promise<JudgeJob | undefined> {
+    const b = (await this.e.store.benchmarks.list({ state: 'COMPLETED' }, { desc: true, limit: 50 })).find((x) => x.narrative?.state === 'PENDING');
+    if (!b) return undefined;
+    await this.e.store.benchmarks.update(b.id, { narrative: { state: 'RUNNING' } });
+    const { results } = await this.detail(b.factoryUid, b.id);
+    const harness = this.e.cfg.harness.force ?? harnessForCustom(this.e.cfg, b.correctnessModel) ?? resolveHarness(this.e.cfg, 'oz');
+    return {
+      kind: 'judge', scoreId: `narrative:${b.id}`, harness, model: b.correctnessModel.replace(/^custom:/, ''), labels: ['summary'],
+      inference: harness === 'native' ? resolveInference(this.e.cfg, b.correctnessModel, (n) => this.e.secrets.get(n)) : undefined,
+      system:
+        'You write the summary of a benchmark that compared configurations of one software agent on the same tasks. Write four to six plain sentences for the engineer deciding which configuration to use: ' +
+        'which configuration did best on quality and by how much, what the cheaper or faster ones give up, anything the numbers do not support (few trials, failed or blocked trials, close results), and what you would do next. ' +
+        'Use only the numbers given. Respond with a single JSON object {"label": "summary", "reasoning": "<the summary>"} and nothing else.',
+      prompt: `## Benchmark\nSuite: ${b.suiteName}. Agent: ${b.agent}. Tasks: ${b.tasks.map((t) => t.title).join('; ')}. Repetitions: ${b.repetitionCount}.\n\n## Results\n\`\`\`json\n${JSON.stringify(results, null, 1).slice(0, 30_000)}\n\`\`\`\n\nReturn the JSON object now.`,
+    };
+  }
+  async finishNarrative(id: string, r: JudgeResult): Promise<void> {
+    const b = await this.e.store.benchmarks.get(id);
+    if (!b) return;
+    await this.e.store.benchmarks.update(id, { narrative: r.ok && r.reasoning?.trim() ? { state: 'DONE', text: r.reasoning.trim() } : { state: 'ERROR' } });
+    this.e.emit({ type: 'benchmark', factoryUid: b.factoryUid, benchmarkRunId: id });
   }
 
   // ================================================================ self-improvement
@@ -517,9 +594,9 @@ export class Improve {
       }),
       runs: await Promise.all(runs.map(async (r) => ({
         ...r,
-        workItem: await this.e.store.workItems.get(r.workItemId),
-        proposals: (await this.e.store.attention.list({ workItemId: r.workItemId })).filter((a) => a.kind === 'DEFINITION_REVIEW'),
-        artifacts: await this.e.store.artifacts.list({ workItemId: r.workItemId }),
+        task: await this.e.store.tasks.get(r.taskId),
+        proposals: (await this.e.store.attention.list({ taskId: r.taskId })).filter((a) => a.kind === 'DEFINITION_REVIEW'),
+        artifacts: await this.e.store.artifacts.list({ taskId: r.taskId }),
       }))),
     };
   }
@@ -539,14 +616,14 @@ export class Improve {
         const runIds = [...new Set(all.map((f) => f.run.id))].slice(0, Math.min(threshold, 50));
         const list = all.filter((f) => runIds.includes(f.run.id));
         const scorers = [...new Set(list.map((f) => f.score.scorer))];
-        const { run, workItem } = await this.e._dispatch(uid, {
+        const { run, task } = await this.e._dispatch(uid, {
           agent: SELF_IMPROVEMENT_AGENT, title: `Self-improvement: ${agent} (${runIds.length} failing run${runIds.length > 1 ? 's' : ''})`,
           prompt: brief(def, agent, list), threadText: `${runIds.length} run${runIds.length > 1 ? 's' : ''} of the ${agent} agent failed ${scorers.join(', ')}; investigating.`,
           source: { kind: 'automation', provider: 'self_improvement', event: trigger },
         });
-        for (const f of list) await this.e.store.scores.update(f.score.id, { reviewedBy: workItem.id });
+        for (const f of list) await this.e.store.scores.update(f.score.id, { reviewedBy: task.id });
         started.push(await this.e.store.improvements.insert({
-          id: newId('si'), factoryUid: uid, agent, trigger, workItemId: workItem.id, runId: run.id, scoreIds: list.map((f) => f.score.id), failingRunIds: runIds, scorers, createdAt: now(),
+          id: newId('si'), factoryUid: uid, agent, trigger, taskId: task.id, runId: run.id, scoreIds: list.map((f) => f.score.id), failingRunIds: runIds, scorers, createdAt: now(),
         }));
       }
       if (started.length) this.e.emit({ type: 'self_improvement', factoryUid: uid });

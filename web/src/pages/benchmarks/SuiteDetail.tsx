@@ -1,32 +1,33 @@
 /** One benchmark suite: its tasks, its settings, launching a run, and past runs. */
 import { useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
-import type { BenchmarkSuiteView, BenchmarkTaskView, FactoryView } from '../../types';
-import { CORRECTNESS_SCORER } from '../../types';
+import type { BenchmarkSuiteDetail, BenchmarkSuiteTask, Factory } from '../../types';
 import { api } from '../../api/api';
 import { ApiProblems, definitionLink } from '../../components/Diagnostics';
 import { Icon } from '../../components/Icon';
+import { ManagedInGitHubNotice } from '../../components/ManagedNotice';
 import { ModelPicker } from '../../components/ModelPicker';
-import { Async, ConfirmButton, EmptyState, FormError, PageHeader, Section } from '../../components/ui';
+import { Async, ConfirmButton, EmptyState, ErrorState, FormError, Loading, PageHeader, Section } from '../../components/ui';
 import { useAction } from '../../hooks/useAction';
 import { useDebouncedCallback, useTitle } from '../../hooks/misc';
 import { useApi } from '../../hooks/useApi';
-import { useServerInfo } from '../../hooks/useServerInfo';
+import { useModels } from '../../hooks/useServerInfo';
 import { useUrlState } from '../../hooks/useUrlState';
-import { normalizeRun, normalizeSuite } from '../../lib/benchmarks';
+import { CORRECTNESS_NAME, formatRepoRef, normalizeRun, normalizeSuiteDetail } from '../../lib/benchmarks';
 import { shortId } from '../../lib/format';
+import { isManagedInGitHub } from '../../state/factories';
 import { useLiveEvent } from '../../live/hooks';
 import { LaunchForm } from './LaunchForm';
 import { BenchmarkRunsTable, benchmarksPath } from './RunsTable';
 import { TaskForm } from './TaskForm';
 
-function SettingsForm({ factory, suite, onSaved, onCancel }: { factory: FactoryView; suite: BenchmarkSuiteView; onSaved: (suite: BenchmarkSuiteView) => void; onCancel: () => void }) {
-  const info = useServerInfo();
+function SettingsForm({ factory, suite, onSaved, onCancel }: { factory: Factory; suite: BenchmarkSuiteDetail; onSaved: (suite: BenchmarkSuiteDetail) => void; onCancel: () => void }) {
+  const { models } = useModels();
   const [name, setName] = useState(suite.name);
   const [description, setDescription] = useState(suite.description ?? '');
-  const [model, setModel] = useState(suite.correctnessModel ?? '');
+  const [model, setModel] = useState(suite.correctness_scorer?.model_id ?? '');
   const save = useAction(() =>
-    api.updateBenchmark(factory.uid, suite.slug, { name: name.trim(), description: description.trim(), correctnessModel: model.trim() || null }),
+    api.updateBenchmark(factory.uid, suite.uid, { name: name.trim(), description: description.trim(), correctness_scorer: model.trim() ? { model_id: model.trim() } : null }),
   );
   const onSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -49,8 +50,8 @@ function SettingsForm({ factory, suite, onSaved, onCancel }: { factory: FactoryV
         </label>
       </div>
       <div className="field">
-        <span className="field__label">{CORRECTNESS_SCORER} judge model</span>
-        <ModelPicker value={model} onChange={setModel} models={info.data?.models ?? []} label={`${CORRECTNESS_SCORER} judge model`} emptyLabel="Default judge model" />
+        <span className="field__label">{CORRECTNESS_NAME} judge model</span>
+        <ModelPicker value={model} onChange={setModel} models={models} label={`${CORRECTNESS_NAME} judge model`} emptyLabel="Default judge model" />
         <span className="field__hint">The model that grades each trial against its task's success criteria.</span>
       </div>
       <ApiProblems error={save.error} factoryUid={factory.uid} />
@@ -66,27 +67,48 @@ function SettingsForm({ factory, suite, onSaved, onCancel }: { factory: FactoryV
   );
 }
 
-function TaskRow({ task, factoryUid, onEdit, onDelete, busy }: { task: BenchmarkTaskView; factoryUid: string; onEdit: () => void; onDelete: () => void; busy: boolean }) {
+function TaskRow({
+  task,
+  factoryUid,
+  readOnly,
+  onEdit,
+  onDelete,
+  busy,
+}: {
+  task: BenchmarkSuiteTask;
+  factoryUid: string;
+  /** The definition is managed in GitHub: tasks are shown, not changed. */
+  readOnly: boolean;
+  onEdit: () => void;
+  onDelete: () => void;
+  busy: boolean;
+}) {
+  const tags = task.tags ?? [];
+  const refs = task.starting_repo_refs ?? [];
   return (
     <li className="task">
       <div className="task__head">
-        <h3 className="task__title">{task.title || task.slug}</h3>
-        {task.tags.map((t) => (
+        <h3 className="task__title">{task.title || task.x_wf.slug}</h3>
+        {tags.map((t) => (
           <span key={t} className="type-tag">
             {t}
           </span>
         ))}
         <span className="def-card__spacer" />
-        <button type="button" className="btn btn--sm btn--ghost" onClick={onEdit}>
-          Edit
-        </button>
-        <ConfirmButton className="btn btn--sm btn--ghost" confirmLabel="Confirm: delete task" busy={busy} onConfirm={onDelete}>
-          <Icon name="trash" size={14} /> Delete
-        </ConfirmButton>
+        {!readOnly && (
+          <>
+            <button type="button" className="btn btn--sm btn--ghost" onClick={onEdit}>
+              Edit
+            </button>
+            <ConfirmButton className="btn btn--sm btn--ghost" confirmLabel="Confirm: delete task" busy={busy} onConfirm={onDelete}>
+              <Icon name="trash" size={14} /> Delete
+            </ConfirmButton>
+          </>
+        )}
       </div>
       <div className="task__criteria">
         <span className="eyebrow">Success criteria</span>
-        <p>{task.successCriteria || <span className="muted">None written: Correctness has nothing to grade against.</span>}</p>
+        <p>{task.success_criteria || <span className="muted">None written: Correctness has nothing to grade against.</span>}</p>
       </div>
       <details className="def-card__details">
         <summary>Prompt</summary>
@@ -95,25 +117,25 @@ function TaskRow({ task, factoryUid, onEdit, onDelete, busy }: { task: Benchmark
         </pre>
       </details>
       <div className="task__meta">
-        {task.sourceRunId && (
+        {task.source_run_id && (
           <span>
             reproduces{' '}
-            <Link to={`/runs/${encodeURIComponent(task.sourceRunId)}`} title={task.sourceRunId}>
-              run <code>{shortId(task.sourceRunId)}</code>
+            <Link to={`/runs/${encodeURIComponent(task.source_run_id)}`} title={task.source_run_id}>
+              run <code>{shortId(task.source_run_id)}</code>
             </Link>
           </span>
         )}
-        {task.startingRepoRefs.length > 0 && (
+        {refs.length > 0 && (
           <span>
             starts at{' '}
-            {task.startingRepoRefs.map((r) => (
-              <code key={r}>{r} </code>
+            {refs.map((r) => (
+              <code key={formatRepoRef(r)}>{formatRepoRef(r)} </code>
             ))}
           </span>
         )}
-        {task.file && (
-          <Link to={definitionLink(factoryUid, task.file)}>
-            <code>{task.file}</code>
+        {task.x_wf.file && (
+          <Link to={definitionLink(factoryUid, task.x_wf.file)}>
+            <code>{task.x_wf.file}</code>
           </Link>
         )}
       </div>
@@ -121,37 +143,101 @@ function TaskRow({ task, factoryUid, onEdit, onDelete, busy }: { task: Benchmark
   );
 }
 
+/** Loads the suite (with its tasks) by UID; the list on the Benchmarks page only has the summary. */
 export function SuiteDetail({
   factory,
-  suite,
+  suiteUid,
   onChanged,
   onDeleted,
 }: {
-  factory: FactoryView;
-  suite: BenchmarkSuiteView;
-  onChanged: (suite: BenchmarkSuiteView) => void;
+  factory: Factory;
+  suiteUid: string;
+  /** The suite or its tasks changed: the list of suites is stale. */
+  onChanged: () => void;
+  onDeleted: () => void;
+}) {
+  const query = useApi(`benchmark:${factory.uid}:${suiteUid}`, async (signal) => normalizeSuiteDetail(await api.benchmark(factory.uid, suiteUid, signal)));
+  const refetchSoon = useDebouncedCallback(query.refetch, 800);
+  useLiveEvent((event) => {
+    // The suite lives in the definition, which can change under this page.
+    if (event.type === 'factory' && event.uid === factory.uid) refetchSoon();
+  });
+  const [, update] = useUrlState();
+
+  if (query.data === undefined) {
+    if (query.error?.status === 404) {
+      return (
+        <EmptyState
+          icon="scale"
+          title="That suite does not exist"
+          action={
+            <button type="button" className="btn btn--sm" onClick={() => update({ suite: null, run: null })}>
+              All suites
+            </button>
+          }
+        >
+          No benchmark suite with id <code>{suiteUid}</code> is defined in this factory.
+        </EmptyState>
+      );
+    }
+    return query.error ? <ErrorState error={query.error} onRetry={query.refetch} title="Could not load the suite" /> : <Loading label="Loading suite" />;
+  }
+  return (
+    <Suite
+      factory={factory}
+      suite={query.data}
+      onSaved={(suite) => {
+        query.setData(() => normalizeSuiteDetail(suite));
+        onChanged();
+      }}
+      onTasksChanged={() => {
+        query.refetch();
+        onChanged();
+      }}
+      onDeleted={onDeleted}
+    />
+  );
+}
+
+function Suite({
+  factory,
+  suite,
+  onSaved,
+  onTasksChanged,
+  onDeleted,
+}: {
+  factory: Factory;
+  suite: BenchmarkSuiteDetail;
+  onSaved: (suite: BenchmarkSuiteDetail) => void;
+  onTasksChanged: () => void;
   onDeleted: () => void;
 }) {
   useTitle(`${suite.name} · Benchmarks`);
   const [, update] = useUrlState();
+  const readOnly = isManagedInGitHub(factory);
   const [panel, setPanel] = useState<'none' | 'launch' | 'settings'>('none');
-  /** 'new', a task slug being edited, or nothing. */
+  /** 'new', the UID of a task being edited, or nothing. */
   const [taskForm, setTaskForm] = useState<string | null>(null);
 
-  const runs = useApi(`benchmark-runs:${factory.uid}:${suite.slug}`, async (signal) => ((await api.benchmarkRuns(factory.uid, suite.slug, signal)).runs ?? []).map(normalizeRun));
+  const runs = useApi(`benchmark-runs:${factory.uid}:${suite.uid}`, async (signal) => (await api.benchmarkRuns(factory.uid, suite.uid, signal)).map(normalizeRun));
   const refetchSoon = useDebouncedCallback(runs.refetch, 1000);
   useLiveEvent((event) => {
-    if (event.type === 'benchmark' && event.factoryUid === factory.uid) refetchSoon();
+    if (event.type === 'benchmark' && event.factory_uid === factory.uid) refetchSoon();
   });
 
-  const changed = (s: BenchmarkSuiteView) => onChanged(normalizeSuite(s));
-  const removeTask = useAction((slug: string) => api.deleteBenchmarkTask(factory.uid, suite.slug, slug));
+  // Deletes answer 204 with no body; `true` tells success from a failed call.
+  const removeTask = useAction(async (taskUid: string) => {
+    await api.deleteBenchmarkTask(factory.uid, suite.uid, taskUid);
+    return true;
+  });
   const removeSuite = useAction(async () => {
-    await api.deleteBenchmark(factory.uid, suite.slug);
+    await api.deleteBenchmark(factory.uid, suite.uid);
     return true;
   });
   const noTasks = suite.tasks.length === 0;
-  const editingTask = taskForm && taskForm !== 'new' ? suite.tasks.find((t) => t.slug === taskForm) : undefined;
+  const editingTask = taskForm && taskForm !== 'new' ? suite.tasks.find((t) => t.uid === taskForm) : undefined;
+  const agent = suite.x_wf.agent_name;
+  const correctnessModel = suite.correctness_scorer?.model_id;
 
   return (
     <>
@@ -166,33 +252,35 @@ export function SuiteDetail({
         title={suite.name}
         meta={
           <>
-            {suite.scopeMode === 'task' ? (
+            {suite.scope_mode === 'task' ? (
               <span>
-                Evaluates whole tasks, entering through <code>{suite.agent}</code>
+                Evaluates whole tasks, entering through <code>{agent}</code>
               </span>
             ) : (
               <span>
-                Evaluates <code>{suite.agent}</code>
+                Evaluates <code>{agent}</code>
               </span>
             )}
             {suite.description && <span className="muted">{suite.description}</span>}
-            {suite.correctnessModel && (
+            {correctnessModel && (
               <span>
-                {CORRECTNESS_SCORER} judged by <code>{suite.correctnessModel}</code>
+                {CORRECTNESS_NAME} judged by <code>{correctnessModel}</code>
               </span>
             )}
-            {suite.file && (
-              <Link to={definitionLink(factory.uid, suite.file)}>
-                <code>{suite.file}</code>
+            {suite.x_wf.file && (
+              <Link to={definitionLink(factory.uid, suite.x_wf.file)}>
+                <code>{suite.x_wf.file}</code>
               </Link>
             )}
           </>
         }
         actions={
           <>
-            <button type="button" className="btn btn--sm" onClick={() => setPanel(panel === 'settings' ? 'none' : 'settings')}>
-              <Icon name="sliders" size={14} /> Settings
-            </button>
+            {!readOnly && (
+              <button type="button" className="btn btn--sm" onClick={() => setPanel(panel === 'settings' ? 'none' : 'settings')}>
+                <Icon name="sliders" size={14} /> Settings
+              </button>
+            )}
             <button
               type="button"
               className="btn btn--sm btn--primary"
@@ -206,13 +294,15 @@ export function SuiteDetail({
         }
       />
 
+      <ManagedInGitHubNotice factory={factory}>The suite and its tasks are part of the definition and cannot be changed here; running the benchmark still works.</ManagedInGitHubNotice>
+
       {panel === 'launch' && !noTasks && (
         <Section title="Run benchmark">
-          <LaunchForm factory={factory} suite={suite} onCancel={() => setPanel('none')} onLaunched={(run) => update({ run: run.id }, { push: true })} />
+          <LaunchForm factory={factory} suite={suite} onCancel={() => setPanel('none')} onLaunched={(runUid) => update({ run: runUid }, { push: true })} />
         </Section>
       )}
 
-      {panel === 'settings' && (
+      {panel === 'settings' && !readOnly && (
         <Section
           title="Suite settings"
           actions={
@@ -234,7 +324,7 @@ export function SuiteDetail({
             suite={suite}
             onCancel={() => setPanel('none')}
             onSaved={(s) => {
-              changed(s);
+              onSaved(s);
               setPanel('none');
             }}
           />
@@ -246,22 +336,23 @@ export function SuiteDetail({
         count={suite.tasks.length}
         flush={suite.tasks.length > 0 && taskForm === null}
         actions={
-          taskForm === null && (
+          taskForm === null &&
+          !readOnly && (
             <button type="button" className="btn btn--sm btn--ghost" onClick={() => setTaskForm('new')}>
               <Icon name="plus" size={14} /> Add task
             </button>
           )
         }
       >
-        {taskForm !== null ? (
+        {taskForm !== null && !readOnly ? (
           <TaskForm
             key={taskForm}
             factory={factory}
             suite={suite}
             task={editingTask}
             onCancel={() => setTaskForm(null)}
-            onSaved={(s) => {
-              changed(s);
+            onSaved={() => {
+              onTasksChanged();
               setTaskForm(null);
             }}
           />
@@ -270,12 +361,14 @@ export function SuiteDetail({
             compact
             title="This suite has no tasks, so it cannot be run yet"
             action={
-              <button type="button" className="btn btn--sm" onClick={() => setTaskForm('new')}>
-                <Icon name="plus" size={14} /> Add task
-              </button>
+              !readOnly && (
+                <button type="button" className="btn btn--sm" onClick={() => setTaskForm('new')}>
+                  <Icon name="plus" size={14} /> Add task
+                </button>
+              )
             }
           >
-            A task is a fixed prompt plus the success criteria a trial is graded against. Copy one from a finished run of <code>{suite.agent}</code>, or write it from scratch.
+            A task is a fixed prompt plus the success criteria a trial is graded against. Copy one from a finished run of <code>{agent}</code>, or write it from scratch.
           </EmptyState>
         ) : (
           <>
@@ -283,14 +376,14 @@ export function SuiteDetail({
             <ul className="task-list">
               {suite.tasks.map((t) => (
                 <TaskRow
-                  key={t.slug}
+                  key={t.uid}
                   task={t}
                   factoryUid={factory.uid}
+                  readOnly={readOnly}
                   busy={removeTask.busy}
-                  onEdit={() => setTaskForm(t.slug)}
+                  onEdit={() => setTaskForm(t.uid)}
                   onDelete={async () => {
-                    const updated = await removeTask.run(t.slug);
-                    if (updated) changed(updated);
+                    if (await removeTask.run(t.uid)) onTasksChanged();
                   }}
                 />
               ))}

@@ -1,6 +1,6 @@
 /** Adds a task to a benchmark suite (from a finished run, or from scratch) or edits one. */
 import { useState, type FormEvent } from 'react';
-import type { BenchmarkSuiteView, BenchmarkTaskRequest, BenchmarkTaskView, FactoryView, Run } from '../../types';
+import type { BenchmarkSuiteDetail, BenchmarkSuiteTask, BenchmarkSuiteTaskCreateRequest, Factory, RunItem } from '../../types';
 import { api } from '../../api/api';
 import { ApiProblems } from '../../components/Diagnostics';
 import { EmptyState, ErrorState, Loading } from '../../components/ui';
@@ -8,13 +8,17 @@ import { useAction } from '../../hooks/useAction';
 import { useNow } from '../../hooks/misc';
 import { useApi } from '../../hooks/useApi';
 import { parseTime, relativeTime, shortId } from '../../lib/format';
+import { isBenchmarkRun, runAgent } from '../../lib/runs';
 
 type Mode = 'run' | 'scratch';
 
-function runLabel(run: Run, now: number): string {
+/** The most recent runs searched for candidates (the server's largest page). */
+const SOURCE_RUNS_LIMIT = 500;
+
+function runLabel(run: RunItem, now: number): string {
   const title = (run.title || run.prompt || '').replace(/\s+/g, ' ').trim();
   const short = title.length > 70 ? `${title.slice(0, 67)}…` : title;
-  return `${short || 'Untitled run'} · ${relativeTime(run.endedAt ?? run.createdAt, now)} · ${shortId(run.id)}`;
+  return `${short || 'Untitled run'} · ${relativeTime(run.finished_at ?? run.created_at, now)} · ${shortId(run.run_id)}`;
 }
 
 export function TaskForm({
@@ -24,11 +28,12 @@ export function TaskForm({
   onSaved,
   onCancel,
 }: {
-  factory: FactoryView;
-  suite: BenchmarkSuiteView;
+  factory: Factory;
+  suite: BenchmarkSuiteDetail;
   /** Present when editing. */
-  task?: BenchmarkTaskView;
-  onSaved: (suite: BenchmarkSuiteView) => void;
+  task?: BenchmarkSuiteTask;
+  /** The task as the server saved it; the caller reads the suite again. */
+  onSaved: (task: BenchmarkSuiteTask) => void;
   onCancel: () => void;
 }) {
   const editing = task !== undefined;
@@ -37,24 +42,27 @@ export function TaskForm({
   const [sourceRunId, setSourceRunId] = useState('');
   const [title, setTitle] = useState(task?.title ?? '');
   const [prompt, setPrompt] = useState(task?.prompt ?? '');
-  const [criteria, setCriteria] = useState(task?.successCriteria ?? '');
+  const [criteria, setCriteria] = useState(task?.success_criteria ?? '');
   const [tags, setTags] = useState((task?.tags ?? []).join(', '));
   const [problem, setProblem] = useState('');
 
   // Finished production runs of the suite's agent are the candidates to reproduce.
+  const agent = suite.x_wf.agent_name;
   const fromRun = !editing && mode === 'run';
-  const runsQuery = useApi(fromRun ? `benchmark-source-runs:${factory.uid}:${suite.agent}` : null, async (signal) => {
-    const res = await api.runs({ factory: factory.uid, state: 'SUCCEEDED', limit: 200 }, signal);
-    return (res.runs ?? [])
-      .filter((r) => r.agentName === suite.agent && r.source?.kind !== 'benchmark')
-      .sort((a, b) => (parseTime(b.endedAt ?? b.createdAt) ?? 0) - (parseTime(a.endedAt ?? a.createdAt) ?? 0));
+  const runsQuery = useApi(fromRun ? `benchmark-source-runs:${factory.uid}:${suite.agent_uid}` : null, async (signal) => {
+    const all = (await api.runs({ factory_uid: factory.uid, limit: SOURCE_RUNS_LIMIT }, signal)).runs ?? [];
+    // Only a trial's root run says it is one; the runs it spawned are told apart by the trial's task.
+    const trialTasks = new Set(all.filter(isBenchmarkRun).map((r) => r.x_wf.task_uid));
+    return all
+      .filter((r) => r.state === 'SUCCEEDED' && runAgent(r) === agent && !trialTasks.has(r.x_wf.task_uid))
+      .sort((a, b) => (parseTime(b.finished_at ?? b.created_at) ?? 0) - (parseTime(a.finished_at ?? a.created_at) ?? 0));
   });
   const runs = runsQuery.data ?? [];
-  const used = new Set(suite.tasks.map((t) => t.sourceRunId).filter(Boolean));
+  const used = new Set(suite.tasks.map((t) => t.source_run_id).filter(Boolean));
 
   const pickRun = (id: string) => {
     setSourceRunId(id);
-    const run = runs.find((r) => r.id === id);
+    const run = runs.find((r) => r.run_id === id);
     // The prompt is the point of picking a run; keep it editable afterwards.
     if (run) {
       setTitle(run.title || '');
@@ -62,8 +70,8 @@ export function TaskForm({
     }
   };
 
-  const save = useAction((body: BenchmarkTaskRequest) =>
-    task ? api.updateBenchmarkTask(factory.uid, suite.slug, task.slug, body) : api.addBenchmarkTask(factory.uid, suite.slug, body),
+  const save = useAction((body: BenchmarkSuiteTaskCreateRequest) =>
+    task ? api.updateBenchmarkTask(factory.uid, suite.uid, task.uid, body) : api.addBenchmarkTask(factory.uid, suite.uid, body),
   );
 
   const onSubmit = async (e: FormEvent) => {
@@ -77,11 +85,11 @@ export function TaskForm({
       .split(',')
       .map((t) => t.trim())
       .filter(Boolean);
-    const body: BenchmarkTaskRequest = { title: title.trim(), prompt: prompt.trim(), successCriteria: criteria.trim() };
-    if (fromRun) body.sourceRunId = sourceRunId;
+    const body: BenchmarkSuiteTaskCreateRequest = { title: title.trim(), prompt: prompt.trim(), success_criteria: criteria.trim() };
+    if (fromRun) body.source_run_id = sourceRunId;
     if (tagList.length > 0 || editing) body.tags = tagList;
-    const updated = await save.run(body);
-    if (updated) onSaved(updated);
+    const saved = await save.run(body);
+    if (saved) onSaved(saved);
   };
 
   const showFields = editing || mode === 'scratch' || sourceRunId !== '';
@@ -115,18 +123,18 @@ export function TaskForm({
             <Loading label="Loading finished runs" />
           )
         ) : runs.length === 0 ? (
-          <EmptyState compact title={`No finished ${suite.agent} runs to copy from`}>
-            Only succeeded production runs of <code>{suite.agent}</code> are offered. Use From scratch, or come back once it has finished some work.
+          <EmptyState compact title={`No finished ${agent} runs to copy from`}>
+            Only succeeded production runs of <code>{agent}</code> are offered. Use From scratch, or come back once it has finished some work.
           </EmptyState>
         ) : (
           <label className="field">
             <span className="field__label">Run to reproduce</span>
             <select className="input" value={sourceRunId} onChange={(e) => pickRun(e.target.value)}>
-              <option value="">Choose a succeeded {suite.agent} run</option>
+              <option value="">Choose a succeeded {agent} run</option>
               {runs.map((r) => (
-                <option key={r.id} value={r.id}>
+                <option key={r.run_id} value={r.run_id}>
                   {runLabel(r, now)}
-                  {used.has(r.id) ? ' (already a task)' : ''}
+                  {used.has(r.run_id) ? ' (already a task)' : ''}
                 </option>
               ))}
             </select>

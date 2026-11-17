@@ -1,30 +1,32 @@
 /** All runs across factories, children grouped under their parent run. */
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import type { Run, RunState } from '../types';
+import type { RunItem, RunState } from '../types';
 import { api } from '../api/api';
 import { AgentTypeTag, BenchmarkTag } from '../components/RunsTree';
 import { RunStatePill, runStateLabel } from '../components/StatePill';
-import { Async, EmptyState, Page, PageHeader, TimeAgo } from '../components/ui';
+import { Async, EmptyState, FormError, Page, PageHeader, TimeAgo } from '../components/ui';
+import { useAction } from '../hooks/useAction';
 import { useDebouncedCallback, useTicker, useTitle } from '../hooks/misc';
 import { useApi } from '../hooks/useApi';
 import { useUrlState } from '../hooks/useUrlState';
-import { formatCost, formatCount, formatDuration, isActiveRun, runDurationMs, shortId } from '../lib/format';
-import { flattenRunTree } from '../lib/runs';
+import { formatCost, formatCount, formatDuration, isWorkingRun, runDurationMs, shortId } from '../lib/format';
+import { flattenRunTree, isBenchmarkRun, runAgent, runCost } from '../lib/runs';
 import { useLiveEvent } from '../live/hooks';
 import { useFactories } from '../state/factories';
 
-const STATES: RunState[] = ['QUEUED', 'INPROGRESS', 'WAITING', 'SUCCEEDED', 'FAILED', 'CANCELLED'];
-const LIMIT = 200;
+const STATES: RunState[] = ['QUEUED', 'INPROGRESS', 'BLOCKED', 'SUCCEEDED', 'FAILED', 'CANCELLED'];
+/** Runs fetched per page; "Load more" follows the cursor. */
+const PAGE = 200;
 
 function parseState(value: string | null): RunState | '' {
   return STATES.find((s) => s === value) ?? '';
 }
 
-function RunsTable({ runs, showFactory }: { runs: Run[]; showFactory: boolean }) {
+function RunsTable({ runs, showFactory }: { runs: RunItem[]; showFactory: boolean }) {
   const { nameOf } = useFactories();
   const nodes = useMemo(() => flattenRunTree(runs, 'desc'), [runs]);
-  const now = useTicker(runs.some(isActiveRun));
+  const now = useTicker(runs.some(isWorkingRun));
   return (
     <div className="table-wrap">
       <table className="table">
@@ -33,7 +35,7 @@ function RunsTable({ runs, showFactory }: { runs: Run[]; showFactory: boolean })
             <th scope="col">Run</th>
             <th scope="col">State</th>
             {showFactory && <th scope="col">Factory</th>}
-            <th scope="col">Work item</th>
+            <th scope="col">Task</th>
             <th scope="col" className="num">
               Turns
             </th>
@@ -48,14 +50,14 @@ function RunsTable({ runs, showFactory }: { runs: Run[]; showFactory: boolean })
         </thead>
         <tbody>
           {nodes.map(({ run, depth }) => (
-            <tr key={run.id} className={depth > 0 ? 'table__child' : undefined}>
+            <tr key={run.run_id} className={depth > 0 ? 'table__child' : undefined}>
               <td>
                 <div className="run-cell" style={{ paddingLeft: Math.min(depth, 6) * 18 }}>
                   {depth > 0 && <span className="run-node__elbow" aria-hidden="true" />}
                   <div className="run-cell__text">
-                    <Link to={`/runs/${encodeURIComponent(run.id)}`} className="run-cell__link">
-                      <span className="run-cell__agent">{run.agentName}</span>
-                      <AgentTypeTag type={run.agentType} />
+                    <Link to={`/runs/${encodeURIComponent(run.run_id)}`} className="run-cell__link">
+                      <span className="run-cell__agent">{runAgent(run)}</span>
+                      <AgentTypeTag type={run.x_wf.agent_type} />
                       <BenchmarkTag run={run} />
                     </Link>
                     {run.title && <div className="run-cell__title">{run.title}</div>}
@@ -67,23 +69,23 @@ function RunsTable({ runs, showFactory }: { runs: Run[]; showFactory: boolean })
               </td>
               {showFactory && (
                 <td>
-                  <Link to={`/f/${encodeURIComponent(run.factoryUid)}`}>{nameOf(run.factoryUid)}</Link>
+                  {run.factory_uid ? <Link to={`/f/${encodeURIComponent(run.factory_uid)}`}>{nameOf(run.factory_uid)}</Link> : <span className="muted">—</span>}
                 </td>
               )}
               <td>
-                {run.workItemId ? (
-                  <Link to={`/work/${encodeURIComponent(run.workItemId)}`} title={run.workItemId}>
-                    <code>{shortId(run.workItemId)}</code>
+                {run.x_wf.task_uid ? (
+                  <Link to={`/tasks/${encodeURIComponent(run.x_wf.task_uid)}`} title={run.x_wf.task_uid}>
+                    <code>{shortId(run.x_wf.task_uid)}</code>
                   </Link>
                 ) : (
                   <span className="muted">—</span>
                 )}
               </td>
-              <td className="num">{formatCount(run.turns)}</td>
-              <td className="num">{formatCost(run.costUsd)}</td>
+              <td className="num">{formatCount(run.x_wf.turns)}</td>
+              <td className="num">{formatCost(runCost(run))}</td>
               <td className="num">{formatDuration(runDurationMs(run, now))}</td>
               <td>
-                <TimeAgo ts={run.startedAt ?? run.createdAt} />
+                <TimeAgo ts={run.started_at ?? run.created_at} />
               </td>
             </tr>
           ))}
@@ -104,16 +106,35 @@ export function RunsPage() {
 
   const query = useApi(
     `runs:${factory}:${state}`,
-    async (signal) => (await api.runs({ factory, state: state || undefined, limit: LIMIT }, signal)).runs ?? [],
+    async (signal) => {
+      const res = await api.runs({ factory_uid: factory, state: state || undefined, limit: PAGE }, signal);
+      return { runs: res.runs ?? [], next: res.page_info?.has_next_page ? res.page_info.next_cursor : undefined };
+    },
     { keepPrevious: true },
   );
-  const refetchSoon = useDebouncedCallback(query.refetch, 700);
   const { setData } = query;
+  // Older pages loaded with "Load more". They belong to one filter; a refetch of the first page keeps them.
+  const [older, setOlder] = useState<{ key: string; runs: RunItem[]; next: string | undefined }>({ key: '', runs: [], next: undefined });
+  const filterKey = `${factory}:${state}`;
+  const extra = older.key === filterKey ? older : undefined;
+  const nextCursor = extra ? extra.next : query.data?.next;
+  const more = useAction(async (cursor: string) => {
+    const res = await api.runs({ factory_uid: factory, state: state || undefined, limit: PAGE, cursor });
+    setOlder((prev) => ({
+      key: filterKey,
+      runs: [...(prev.key === filterKey ? prev.runs : []), ...(res.runs ?? [])],
+      next: res.page_info?.has_next_page ? res.page_info.next_cursor : undefined,
+    }));
+  });
+
+  const refetchSoon = useDebouncedCallback(query.refetch, 700);
   useLiveEvent((event) => {
     if (event.type !== 'run') return;
     const run = event.run;
     // Patch rows already on screen right away; let a refetch sort out membership.
-    setData((list) => (list.some((r) => r.id === run.id) ? list.map((r) => (r.id === run.id ? run : r)) : list));
+    const patch = (list: RunItem[]) => (list.some((r) => r.run_id === run.run_id) ? list.map((r) => (r.run_id === run.run_id ? run : r)) : list);
+    setData((d) => ({ ...d, runs: patch(d.runs) }));
+    setOlder((prev) => ({ ...prev, runs: patch(prev.runs) }));
     refetchSoon();
   });
 
@@ -151,20 +172,31 @@ export function RunsPage() {
 
       <div className={query.stale ? 'is-refreshing' : undefined}>
         <Async query={query} label="Loading runs">
-          {(all) => {
-            // A trial's sub-agent runs belong to the same hidden work item, so hide by work item.
-            const benchmarkWorkItems = new Set(all.filter((r) => r.source?.kind === 'benchmark').map((r) => r.workItemId));
-            const runs = showBenchmarks ? all : all.filter((r) => !benchmarkWorkItems.has(r.workItemId));
+          {(data) => {
+            // The first page is refetched live; older pages may repeat a run that moved, so the first copy wins.
+            const seen = new Set<string>();
+            const all = [...data.runs, ...(extra?.runs ?? [])].filter((r) => (seen.has(r.run_id) ? false : (seen.add(r.run_id), true)));
+            // A trial's sub-agent runs belong to the same hidden task, so hide by task.
+            const benchmarkTasks = new Set(all.filter(isBenchmarkRun).map((r) => r.x_wf.task_uid));
+            const runs = showBenchmarks ? all : all.filter((r) => !benchmarkTasks.has(r.x_wf.task_uid));
             const hidden = all.length - runs.length;
+            const loadMore = nextCursor && (
+              <button type="button" className="btn btn--sm" disabled={more.busy} onClick={() => void more.run(nextCursor)}>
+                {more.busy ? 'Loading…' : 'Load more'}
+              </button>
+            );
             if (runs.length === 0 && hidden > 0) {
               return (
                 <EmptyState
                   icon="runs"
                   title="Only benchmark runs match"
                   action={
-                    <button type="button" className="btn btn--sm" onClick={() => update({ benchmarks: 'show' })}>
-                      Show benchmark runs
-                    </button>
+                    <>
+                      <button type="button" className="btn btn--sm" onClick={() => update({ benchmarks: 'show' })}>
+                        Show benchmark runs
+                      </button>
+                      {loadMore}
+                    </>
                   }
                 >
                   {hidden === 1 ? '1 benchmark run is' : `${hidden} benchmark runs are`} hidden. Benchmark trials are listed with their benchmark run under each factory.
@@ -192,12 +224,14 @@ export function RunsPage() {
             ) : (
               <>
                 <RunsTable runs={runs} showFactory={!factory} />
-                {(all.length >= LIMIT || hidden > 0) && (
+                {(nextCursor || hidden > 0) && (
                   <p className="table-note">
-                    {all.length >= LIMIT ? `Showing the most recent ${LIMIT} runs. Filter to narrow down. ` : ''}
-                    {hidden > 0 ? `${hidden} benchmark ${hidden === 1 ? 'run is' : 'runs are'} hidden.` : ''}
+                    {nextCursor ? `Showing the most recent ${all.length} runs. ` : ''}
+                    {hidden > 0 ? `${hidden} benchmark ${hidden === 1 ? 'run is' : 'runs are'} hidden. ` : ''}
+                    {loadMore}
                   </p>
                 )}
+                <FormError error={more.error} />
               </>
             );
           }}

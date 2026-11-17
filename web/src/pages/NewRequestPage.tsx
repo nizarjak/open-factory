@@ -1,7 +1,7 @@
 /** New request: pick a factory, describe the work, hand it to the foreman. */
 import { useEffect, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import type { CreateRunRequest } from '../types';
+import type { FactoryRunRequest } from '../types';
 import { api } from '../api/api';
 import { Icon } from '../components/Icon';
 import { EmptyState, ErrorState, FormError, Loading, Page, PageHeader } from '../components/ui';
@@ -26,13 +26,13 @@ export function NewRequestPage() {
     if (!factories.some((f) => f.uid === factoryUid)) setFactoryUid(factories[0]?.uid ?? '');
   }, [factories, factoryUid]);
 
-  const create = useAction((uid: string, body: CreateRunRequest) => api.createRun(uid, body));
+  const create = useAction((uid: string, body: FactoryRunRequest) => api.createRun(uid, body));
   const factory = factories.find((f) => f.uid === factoryUid);
   const canSubmit = Boolean(factory && prompt.trim() && !create.busy);
 
   const submit = async () => {
     if (!factory || !prompt.trim() || create.busy) return;
-    const body: CreateRunRequest = { prompt: prompt.trim() };
+    const body: FactoryRunRequest = { prompt: prompt.trim() };
     if (title.trim()) body.title = title.trim();
     const ref = ticket.trim();
     if (ref) {
@@ -41,7 +41,7 @@ export function NewRequestPage() {
       else body.ticket_ref = ref;
     }
     const res = await create.run(factory.uid, body);
-    if (res?.work_item_id) navigate(`/work/${encodeURIComponent(res.work_item_id)}`);
+    if (res?.x_wf?.task_uid) navigate(`/tasks/${encodeURIComponent(res.x_wf.task_uid)}`);
     else if (res?.run_id) navigate(`/runs/${encodeURIComponent(res.run_id)}`);
   };
 
@@ -133,7 +133,7 @@ export function NewRequestPage() {
 
   return (
     <Page>
-      <PageHeader title="New request" meta={<span className="muted">The foreman triages it, plans the work and reports back in the work item.</span>} />
+      <PageHeader title="New request" meta={<span className="muted">The foreman triages it, plans the work and reports back in the task.</span>} />
       {body}
     </Page>
   );

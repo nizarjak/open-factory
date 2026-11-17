@@ -1,36 +1,41 @@
 /**
  * Self-improvement: scorer failures are collected per agent and, once there are
- * enough (or they are old enough), start a follow-up work item that proposes a
- * fix. This page shows what feeds it, what is pending, and what it produced.
+ * enough (or they are old enough), start a follow-up task that proposes a fix.
+ * This page leads with what it proposed (needs review, approved, rejected; each
+ * as Problem / Solution), then shows what feeds it, what is pending, and its runs.
  */
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import type { AttentionItem, FactoryView, SelfImprovementRun, SelfImprovementStatus } from '../types';
-import { api } from '../api/api';
+import type { FactoryInboxItem, SelfImprovementRunView, SelfImprovementStatus } from '../types';
+import { api, type StartedSelfImprovementRun } from '../api/api';
 import { ArtifactList } from '../components/ArtifactList';
 import { definitionLink } from '../components/Diagnostics';
-import { ATTENTION_LABEL } from '../components/AttentionActions';
 import { Icon } from '../components/Icon';
+import { StatTile } from '../components/charts';
+import { isOpen, notificationFlavor, notificationLabel } from '../components/NotificationActions';
 import { Pill, StageTag } from '../components/StatePill';
 import { Async, EmptyState, Fact, Facts, FormError, Page, PageHeader, Section, TagList, TimeAgo } from '../components/ui';
 import { useAction } from '../hooks/useAction';
 import { useDebouncedCallback, useNow, useTitle } from '../hooks/misc';
 import { useApi } from '../hooks/useApi';
+import { useUrlState } from '../hooks/useUrlState';
 import { parseTime, plural, shortId } from '../lib/format';
+import { isFinishedStage } from '../lib/stages';
 import { useLiveEvent } from '../live/hooks';
-import { useFactory } from './FactoryLayout';
+import { isManagedInGitHub } from '../state/factories';
+import { useDefinition, useFactory } from './FactoryLayout';
+import { collectProposals, countProposals, proposalAnchor, ProposalGroups, proposalState, ReviewBar, type ProposalState } from './selfimprovement/Proposals';
 
 const DAY_MS = 86_400_000;
 
 function normalize(s: SelfImprovementStatus): SelfImprovementStatus {
   return {
     ...s,
-    enabledScorers: s.enabledScorers ?? [],
-    agents: s.agents ?? [],
+    enabled_scorers: s.enabled_scorers ?? [],
+    agents: (s.agents ?? []).map((a) => ({ ...a, scorers: a.scorers ?? [] })),
     runs: (s.runs ?? []).map((r) => ({
       ...r,
-      scoreIds: r.scoreIds ?? [],
-      failingRunIds: r.failingRunIds ?? [],
+      failing_run_ids: r.failing_run_ids ?? [],
       scorers: r.scorers ?? [],
       proposals: r.proposals ?? [],
       artifacts: r.artifacts ?? [],
@@ -38,10 +43,11 @@ function normalize(s: SelfImprovementStatus): SelfImprovementStatus {
   };
 }
 
-function ProposalStatus({ item }: { item: AttentionItem }) {
-  if (item.status === 'OPEN') return <Pill tone="waiting">Waiting for review</Pill>;
-  const action = item.resolution?.action;
-  if (action === 'approve') return <Pill tone="ok">{item.kind === 'DEFINITION_REVIEW' ? 'Applied' : 'Approved'}</Pill>;
+function ProposalStatus({ item }: { item: FactoryInboxItem }) {
+  if (isOpen(item)) return <Pill tone="waiting">Waiting for review</Pill>;
+  const action = item.x_wf.resolution?.action;
+  // Approving a definition change merges its branch into the definition.
+  if (action === 'approve') return <Pill tone="ok">{notificationFlavor(item) === 'definition_review' ? 'Merged' : 'Approved'}</Pill>;
   if (action === 'merged') return <Pill tone="ok">Merged</Pill>;
   if (action === 'request_changes') return <Pill tone="progress">Changes requested</Pill>;
   if (action === 'dismiss') return <Pill tone="muted">Dismissed</Pill>;
@@ -50,9 +56,11 @@ function ProposalStatus({ item }: { item: AttentionItem }) {
 }
 
 /** The built-in agent that does the investigating. It is managed by the platform, not listed under Agents. */
-function InvestigatorCard({ factory }: { factory: FactoryView }) {
-  const agent = factory.selfImprovementAgent;
+function InvestigatorCard() {
+  const factory = useFactory();
+  const agent = useDefinition().self_improvement_agent;
   if (!agent) return null;
+  const managed = isManagedInGitHub(factory);
   return (
     <Section title="The self-improvement agent">
       <p className="si-agent__intro">
@@ -61,10 +69,10 @@ function InvestigatorCard({ factory }: { factory: FactoryView }) {
       </p>
       <Facts>
         <Fact label="Harness">
-          <code>{agent.resolvedHarness || '—'}</code>
+          <code>{agent.resolved_harness || '—'}</code>
         </Fact>
         <Fact label="Model">
-          <code>{agent.resolvedModel || agent.model || '—'}</code>
+          <code>{agent.resolved_model || agent.model || '—'}</code>
           {(!agent.model || agent.model === 'auto') && <span className="muted"> server default</span>}
         </Fact>
         <Fact label="Configured by">
@@ -74,7 +82,17 @@ function InvestigatorCard({ factory }: { factory: FactoryView }) {
             </Link>
           ) : (
             <span>
-              Defaults. Create <code>self-improvement/agent.md</code> in <Link to={definitionLink(factory.uid)}>Definition</Link> to set its model or add guidance.
+              Defaults. {managed ? 'Add' : 'Create'} <code>self-improvement/agent.md</code>{' '}
+              {managed ? (
+                <>
+                  to the <Link to={definitionLink(factory.uid)}>definition</Link> in GitHub
+                </>
+              ) : (
+                <>
+                  in <Link to={definitionLink(factory.uid)}>Definition</Link>
+                </>
+              )}{' '}
+              to set its model or add guidance.
             </span>
           )}
         </Fact>
@@ -107,26 +125,26 @@ function AgentsTable({ status }: { status: SelfImprovementStatus }) {
         </thead>
         <tbody>
           {status.agents.map((a) => {
-            const oldest = parseTime(a.oldestFailureAt);
+            const oldest = parseTime(a.oldest_failure_at);
             const ageDays = oldest === undefined ? undefined : (now - oldest) / DAY_MS;
-            const overCount = a.unreviewedFailures >= status.threshold;
-            const overAge = ageDays !== undefined && ageDays >= status.maxAgeDays;
+            const overCount = a.unreviewed_failures >= status.threshold;
+            const overAge = ageDays !== undefined && ageDays >= status.max_age_days;
             return (
               <tr key={a.agent}>
                 <td>
                   <code>{a.agent}</code>
                 </td>
                 <td>
-                  <span className={overCount ? 'num over' : 'num'}>{a.unreviewedFailures}</span>
+                  <span className={overCount ? 'num over' : 'num'}>{a.unreviewed_failures}</span>
                   <span className="muted"> of {status.threshold} needed</span>
                 </td>
                 <td>
-                  {a.oldestFailureAt ? (
+                  {a.oldest_failure_at ? (
                     <>
                       <span className={overAge ? 'over' : undefined}>
-                        <TimeAgo ts={a.oldestFailureAt} />
+                        <TimeAgo ts={a.oldest_failure_at} />
                       </span>
-                      <span className="muted"> · limit {plural(status.maxAgeDays, 'day')}</span>
+                      <span className="muted"> · limit {plural(status.max_age_days, 'day')}</span>
                     </>
                   ) : (
                     <span className="muted">—</span>
@@ -140,7 +158,7 @@ function AgentsTable({ status }: { status: SelfImprovementStatus }) {
                     <Pill tone="waiting" title={overCount ? 'Enough unreviewed failures' : 'The oldest failure passed the age limit'}>
                       Due
                     </Pill>
-                  ) : a.unreviewedFailures > 0 ? (
+                  ) : a.unreviewed_failures > 0 ? (
                     <span className="muted">Not yet due</span>
                   ) : (
                     <span className="muted">Nothing to review</span>
@@ -155,30 +173,64 @@ function AgentsTable({ status }: { status: SelfImprovementStatus }) {
   );
 }
 
-function RunCard({ run }: { run: SelfImprovementStatus['runs'][number] }) {
-  const failing = run.failingRunIds;
+/** The numbers at the top: how many runs failed, and how the proposals made from them fared. */
+function Summary({ status }: { status: SelfImprovementStatus }) {
+  const investigated = new Set(status.runs.flatMap((r) => r.failing_run_ids)).size;
+  const waiting = status.agents.reduce((n, a) => n + a.unreviewed_failures, 0);
+  const counts = countProposals(collectProposals(status.runs));
+  const total = counts.pending + counts.approved + counts.rejected;
+  return (
+    <div className="stats si-summary">
+      <StatTile
+        label="Failed runs"
+        value={investigated + waiting}
+        hint={
+          <>
+            {investigated} investigated in {plural(status.runs.length, 'run')} · {waiting} waiting
+          </>
+        }
+      />
+      <StatTile
+        label="Needs review"
+        value={counts.pending}
+        hint={counts.pending === 0 ? 'No proposal is waiting for you' : `${plural(counts.pending, 'proposal')} waiting for a decision`}
+      />
+      <div className="stat si-summary__bar">
+        <div className="stat__label">Proposals</div>
+        <div className="stat__value">{total}</div>
+        <ReviewBar counts={counts} />
+      </div>
+    </div>
+  );
+}
+
+const PROPOSAL_GROUPS: ProposalState[] = ['pending', 'approved', 'rejected'];
+
+function RunCard({ run, onReview }: { run: SelfImprovementRunView; /** Go to this proposal's card at the top of the page. */ onReview: (item: FactoryInboxItem) => void }) {
+  const failing = run.failing_run_ids;
+  const taskPath = `/tasks/${encodeURIComponent(run.task_uid)}`;
   return (
     <li className="si-run">
       <div className="si-run__head">
         <code className="si-run__agent">{run.agent}</code>
         <span className="type-tag">{run.trigger}</span>
-        <TimeAgo ts={run.createdAt} />
+        <TimeAgo ts={run.created_at} />
         <span className="si-run__spacer" />
-        {run.workItem ? (
+        {run.task ? (
           <>
-            <StageTag stage={run.workItem.stage} />
-            <Link to={`/work/${encodeURIComponent(run.workItemId)}`} className="si-run__work">
-              {run.workItem.title || `Work item ${shortId(run.workItemId)}`}
+            <StageTag stage={run.task.stage} />
+            <Link to={taskPath} className="si-run__work">
+              {run.task.title || `Task ${shortId(run.task_uid)}`}
             </Link>
           </>
         ) : (
-          <Link to={`/work/${encodeURIComponent(run.workItemId)}`}>
-            work item <code>{shortId(run.workItemId)}</code>
+          <Link to={taskPath}>
+            task <code>{shortId(run.task_uid)}</code>
           </Link>
         )}
-        {run.runId && (
-          <Link to={`/runs/${encodeURIComponent(run.runId)}`} title={run.runId}>
-            run <code>{shortId(run.runId)}</code>
+        {run.run_id && (
+          <Link to={`/runs/${encodeURIComponent(run.run_id)}`} title={run.run_id}>
+            run <code>{shortId(run.run_id)}</code>
           </Link>
         )}
       </div>
@@ -211,19 +263,19 @@ function RunCard({ run }: { run: SelfImprovementStatus['runs'][number] }) {
           <dd>
             {run.proposals.length === 0 ? (
               <span className="muted">
-                {run.workItem && (run.workItem.stage === 'COMPLETE' || run.workItem.stage === 'CANCELLED') ? 'It finished without proposing a change.' : 'Nothing proposed yet.'}
+                {run.task && isFinishedStage(run.task.stage) ? 'It finished without proposing a change.' : 'Nothing proposed yet.'}
               </span>
             ) : (
               <ul className="si-proposals">
                 {run.proposals.map((p) => (
-                  <li key={p.id}>
+                  <li key={p.notification_uid}>
                     <ProposalStatus item={p} />
-                    <span className="muted">{ATTENTION_LABEL[p.kind] ?? p.kind}</span>
+                    <span className="muted">{notificationLabel(p)}</span>
                     <span className="si-proposals__title">{p.title}</span>
-                    {p.status === 'OPEN' && (
-                      <Link to={`/work/${encodeURIComponent(p.workItemId)}`} className="btn btn--sm">
+                    {isOpen(p) && (
+                      <button type="button" className="btn btn--sm" title="Go to this proposal’s card above" onClick={() => onReview(p)}>
                         Review
-                      </Link>
+                      </button>
                     )}
                   </li>
                 ))}
@@ -246,22 +298,54 @@ export function SelfImprovementPage() {
   const factory = useFactory();
   useTitle(`Self-improvement · ${factory.name}`);
   const scorersPath = `/f/${encodeURIComponent(factory.uid)}/scorers`;
+  // A GitHub-managed definition is changed in its repository; reading and starting a run still work here.
+  const managed = isManagedInGitHub(factory);
 
   const query = useApi(`self-improvement:${factory.uid}`, async (signal) => normalize(await api.selfImprovement(factory.uid, signal)));
   const refetchSoon = useDebouncedCallback(query.refetch, 800);
   useLiveEvent((event) => {
     if (
-      (event.type === 'self_improvement' && event.factoryUid === factory.uid) ||
-      (event.type === 'score' && event.score.factoryUid === factory.uid) ||
-      (event.type === 'attention' && event.item.factoryUid === factory.uid) ||
-      (event.type === 'work_item' && event.workItem.factoryUid === factory.uid) ||
+      (event.type === 'self_improvement' && event.factory_uid === factory.uid) ||
+      (event.type === 'score' && event.factory_uid === factory.uid) ||
+      (event.type === 'notification' && event.item.factory_uid === factory.uid) ||
+      (event.type === 'task' && event.task.factory_uid === factory.uid) ||
       (event.type === 'factory' && event.uid === factory.uid)
     ) {
       refetchSoon();
     }
   });
 
-  const [started, setStarted] = useState<SelfImprovementRun[] | undefined>(undefined);
+  const [params, update] = useUrlState();
+  const group = PROPOSAL_GROUPS.find((g) => g === params.get('proposals')) ?? 'pending';
+  /** A proposal was resolved or read here: show the fresh copy without waiting for the refetch. */
+  const { setData } = query;
+  const patchProposal = (item: FactoryInboxItem) => {
+    setData((s) => ({ ...s, runs: s.runs.map((r) => ({ ...r, proposals: r.proposals.map((p) => (p.notification_uid === item.notification_uid ? item : p)) })) }));
+    refetchSoon();
+  };
+
+  // "Review" in the runs list goes to the proposal's card: open the group it is in, then bring the card into view.
+  const [target, setTarget] = useState<{ uid: string; at: number } | undefined>(undefined);
+  const reviewProposal = (item: FactoryInboxItem) => {
+    const g = proposalState(item);
+    update({ proposals: g === 'pending' ? null : g });
+    setTarget({ uid: item.notification_uid, at: Date.now() });
+  };
+  useEffect(() => {
+    if (!target) return;
+    const el = document.getElementById(proposalAnchor(target.uid));
+    if (!el) return;
+    el.scrollIntoView({ block: 'start', behavior: 'smooth' });
+    el.focus({ preventScroll: true });
+    el.classList.add('ps--target');
+    const timer = setTimeout(() => el.classList.remove('ps--target'), 2400);
+    return () => {
+      clearTimeout(timer);
+      el.classList.remove('ps--target');
+    };
+  }, [target, group]);
+
+  const [started, setStarted] = useState<StartedSelfImprovementRun[] | undefined>(undefined);
   const runNow = useAction(() => api.runSelfImprovement(factory.uid));
 
   return (
@@ -271,8 +355,8 @@ export function SelfImprovementPage() {
         title="Self-improvement"
         meta={
           <span className="muted">
-            When scorers fail an agent's runs, a follow-up work item investigates and proposes a fix to the code or to this factory's own definition. Nothing is
-            adopted without your review.
+            When scorers fail an agent's runs, a follow-up task investigates and proposes a fix to the code or to this factory's own definition. Nothing is adopted
+            without your review.
           </span>
         }
         actions={
@@ -304,9 +388,9 @@ export function SelfImprovementPage() {
             <span>
               Started {plural(started.length, 'run')}:{' '}
               {started.map((r, i) => (
-                <span key={r.id}>
+                <span key={r.uid}>
                   {i > 0 ? ', ' : ''}
-                  <Link to={`/work/${encodeURIComponent(r.workItemId)}`}>{r.agent}</Link>
+                  <Link to={`/tasks/${encodeURIComponent(r.task_uid)}`}>{r.agent}</Link>
                 </span>
               ))}
               .
@@ -321,8 +405,17 @@ export function SelfImprovementPage() {
       <Async query={query} label="Loading self-improvement">
         {(status) => (
           <>
-            <Section title="Scorers that feed it" count={status.enabledScorers.length}>
-              {status.enabledScorers.length === 0 ? (
+            <Summary status={status} />
+
+            <ProposalGroups
+              entries={collectProposals(status.runs)}
+              group={group}
+              onGroup={(g) => update({ proposals: g === 'pending' ? null : g })}
+              onChanged={patchProposal}
+            />
+
+            <Section title="Scorers that feed it" count={status.enabled_scorers.length}>
+              {status.enabled_scorers.length === 0 ? (
                 <EmptyState
                   compact
                   title="No scorer feeds self-improvement yet"
@@ -332,14 +425,21 @@ export function SelfImprovementPage() {
                     </Link>
                   }
                 >
-                  Turn on "Feeds self-improvement" for a scorer. From then on its failures are collected here, per agent.
+                  {managed ? (
+                    <>
+                      Set <code>selfImprovement: true</code> in a scorer's file in GitHub.
+                    </>
+                  ) : (
+                    'Turn on "Feeds self-improvement" for a scorer.'
+                  )}{' '}
+                  From then on its failures are collected here, per agent.
                 </EmptyState>
               ) : (
                 <p className="si-feed">
-                  <TagList items={status.enabledScorers} />
+                  <TagList items={status.enabled_scorers} />
                   <span className="muted">
-                    A run starts for an agent at {plural(status.threshold, 'unreviewed failure')}, or when its oldest one is {plural(status.maxAgeDays, 'day')} old.{' '}
-                    <Link to={scorersPath}>Change which scorers feed it</Link>
+                    A run starts for an agent at {plural(status.threshold, 'unreviewed failure')}, or when its oldest one is {plural(status.max_age_days, 'day')} old.{' '}
+                    <Link to={scorersPath}>{managed ? 'See which scorers feed it' : 'Change which scorers feed it'}</Link>
                   </span>
                 </p>
               )}
@@ -355,7 +455,7 @@ export function SelfImprovementPage() {
               )}
             </Section>
 
-            <InvestigatorCard factory={factory} />
+            <InvestigatorCard />
 
             <Section title="Runs" count={status.runs.length} flush={status.runs.length > 0}>
               {status.runs.length === 0 ? (
@@ -365,7 +465,7 @@ export function SelfImprovementPage() {
               ) : (
                 <ul className="si-runs">
                   {status.runs.map((run) => (
-                    <RunCard key={run.id} run={run} />
+                    <RunCard key={run.uid} run={run} onReview={reviewProposal} />
                   ))}
                 </ul>
               )}

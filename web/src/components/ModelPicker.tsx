@@ -1,13 +1,21 @@
-/** Model choice: the server's offered models, or any other id typed by hand. */
+/**
+ * Model choice: the server's offered models (its own, and `custom:<name>` ones served by its
+ * custom inference endpoints), the factory's model routers where a router may stand for a
+ * model, or any other id typed by hand.
+ */
 import { useState } from 'react';
-import type { ServerInfo } from '../types';
+import type { ModelInfo, RouterView } from '../types';
 
 const CUSTOM = '__custom__';
+/** `GET /agent/models` lists a custom endpoint's model as `custom:<model-name>`. */
+const CUSTOM_ENDPOINT_PREFIX = 'custom:';
+const NO_ROUTERS: readonly RouterView[] = [];
 
 export function ModelPicker({
   value,
   onChange,
   models,
+  routers = NO_ROUTERS,
   label,
   small,
   invalid,
@@ -15,7 +23,13 @@ export function ModelPicker({
 }: {
   value: string;
   onChange: (model: string) => void;
-  models: ServerInfo['models'];
+  /** From `GET /agent/models` (see `useModels`). */
+  models: readonly ModelInfo[];
+  /**
+   * The factory's model routers (`FactoryDefinitionView.routers`). A router's name stands for a
+   * model wherever an agent's run takes one; leave this out where it does not (judge models).
+   */
+  routers?: readonly RouterView[];
   /** Accessible name; the visible label is the caller's. */
   label: string;
   small?: boolean;
@@ -23,13 +37,22 @@ export function ModelPicker({
   /** When set, "no model" is a valid choice with this label (e.g. "Keep the agent's model"). */
   emptyLabel?: string;
 }) {
-  const known = models.some((m) => m.id === value);
+  const known = models.some((m) => m.id === value) || routers.some((r) => r.name === value);
+  // Models on a custom inference endpoint are listed apart: they are this server's own, not a provider's.
+  const builtIn = models.filter((m) => !m.id.startsWith(CUSTOM_ENDPOINT_PREFIX));
+  const onEndpoints = models.filter((m) => m.id.startsWith(CUSTOM_ENDPOINT_PREFIX));
+  const grouped = onEndpoints.length > 0 || routers.length > 0;
+  const option = (m: ModelInfo) => (
+    <option key={m.id} value={m.id} title={m.description}>
+      {m.display_name && m.display_name !== m.id ? `${m.display_name} (${m.id})` : m.id}
+    </option>
+  );
   // "Other" stays selected while the box is empty, so typing can start.
   const [customPicked, setCustomPicked] = useState(false);
   const custom = customPicked || (value !== '' && !known);
   const inputClass = `input input--mono${small ? ' input--sm' : ''}`;
 
-  if (models.length === 0) {
+  if (models.length === 0 && routers.length === 0) {
     return (
       <input
         className={inputClass}
@@ -60,11 +83,17 @@ export function ModelPicker({
         }}
       >
         {emptyLabel !== undefined ? <option value="">{emptyLabel}</option> : value === '' && !custom && <option value="">Choose a model</option>}
-        {models.map((m) => (
-          <option key={m.id} value={m.id}>
-            {m.label && m.label !== m.id ? `${m.label} (${m.id})` : m.id}
-          </option>
-        ))}
+        {grouped ? <optgroup label="Models">{builtIn.map(option)}</optgroup> : builtIn.map(option)}
+        {onEndpoints.length > 0 && <optgroup label="Custom endpoints">{onEndpoints.map(option)}</optgroup>}
+        {routers.length > 0 && (
+          <optgroup label="Model routers">
+            {routers.map((r) => (
+              <option key={`router:${r.name}`} value={r.name} title={`Chooses a model on the run's first turn; starts on ${r.default}`}>
+                {r.display_name && r.display_name !== r.name ? `${r.display_name} (${r.name})` : r.name} — router
+              </option>
+            ))}
+          </optgroup>
+        )}
         <option value={CUSTOM}>Other…</option>
       </select>
       {custom && (

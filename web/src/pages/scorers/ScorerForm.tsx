@@ -1,19 +1,22 @@
 /** Creates a scorer (an LLM judge) in the factory definition, or edits an existing one. */
 import { useState, type FormEvent } from 'react';
-import type { FactoryView, ScorerRequest, ScorerView } from '../../types';
+import type { CreateScorerRequest, Factory, ScorerListItem, ScorerResponse } from '../../types';
 import { api } from '../../api/api';
 import { ApiProblems } from '../../components/Diagnostics';
 import { Icon } from '../../components/Icon';
 import { ModelPicker } from '../../components/ModelPicker';
 import { useAction } from '../../hooks/useAction';
-import { useServerInfo } from '../../hooks/useServerInfo';
-import { useFactories } from '../../state/factories';
+import { useModels } from '../../hooks/useServerInfo';
+import { useDefinition } from '../FactoryLayout';
 
 interface LabelDraft {
   value: string;
   description: string;
   score: string;
 }
+
+/** The scopes a definition file can express; the form offers only these. */
+type WritableScope = 'selected_agents' | 'task';
 
 const DEFAULT_LABELS: LabelDraft[] = [
   { value: 'pass', description: '', score: '1' },
@@ -26,52 +29,73 @@ function parseUnit(text: string): number | undefined {
   return Number.isFinite(n) && n >= 0 && n <= 1 ? n : undefined;
 }
 
-export function ScorerForm({ factory, scorer, onDone }: { factory: FactoryView; /** Present when editing. */ scorer?: ScorerView; onDone: () => void }) {
-  const { upsert } = useFactories();
-  const info = useServerInfo();
-  const models = info.data?.models ?? [];
+export function ScorerForm({
+  factory,
+  scorer,
+  scorers,
+  onSaved,
+  onDone,
+}: {
+  factory: Factory;
+  /** Present when editing. */
+  scorer?: ScorerListItem;
+  /** The factory's scorers, to catch a duplicate name before asking the server. */
+  scorers: readonly ScorerListItem[];
+  /** Called with the server's copy once it is written to the definition. */
+  onSaved: (saved: ScorerResponse) => void;
+  onDone: () => void;
+}) {
+  const definition = useDefinition();
+  const { models } = useModels();
   const editing = scorer !== undefined;
+
+  // Agents are picked by UID. A scorer may still name an agent the definition no longer has; keep it listed so it can be unticked.
+  const agentOptions = [
+    ...definition.agents.map((a) => ({ uid: a.uid, name: a.name })),
+    ...(scorer?.agents ?? []).filter((a) => !definition.agents.some((d) => d.uid === a.uid)).map((a) => ({ uid: a.uid, name: a.name })),
+  ];
 
   const [name, setName] = useState(scorer?.name ?? '');
   const [description, setDescription] = useState(scorer?.description ?? '');
-  const [scopeMode, setScopeMode] = useState<ScorerRequest['scopeMode']>(scorer?.scopeMode ?? 'selected_agents');
-  /** Agent name → whether runs it starts are judged too. */
-  const [agents, setAgents] = useState<Map<string, boolean>>(new Map((scorer?.agents ?? []).map((a) => [a.name, Boolean(a.includeDescendants)])));
-  const [model, setModel] = useState(scorer?.model ?? '');
-  const [rubric, setRubric] = useState(scorer?.rubric ?? '');
+  const [scopeMode, setScopeMode] = useState<WritableScope>(scorer?.scope_mode === 'task' ? 'task' : 'selected_agents');
+  /** Agent UID → whether runs it starts are judged too. */
+  const [agents, setAgents] = useState<Map<string, boolean>>(new Map((scorer?.agents ?? []).map((a) => [a.uid, Boolean(a.include_descendants)])));
+  const [model, setModel] = useState(scorer?.model_id ?? '');
+  const [rubric, setRubric] = useState(scorer?.scoring_prompt ?? '');
   const [labels, setLabels] = useState<LabelDraft[]>(
-    scorer?.labels?.length ? scorer.labels.map((l) => ({ value: l.value, description: l.description ?? '', score: String(l.score) })) : DEFAULT_LABELS,
+    scorer?.allowed_classifications?.length
+      ? scorer.allowed_classifications.map((l) => ({ value: l.value, description: l.description ?? '', score: String(l.score) }))
+      : DEFAULT_LABELS,
   );
-  const [passingScore, setPassingScore] = useState(String(scorer?.passingScore ?? 1));
-  const [samplingPct, setSamplingPct] = useState(String(scorer?.samplingRate ?? 10));
-  const [selfImprovement, setSelfImprovement] = useState(Boolean(scorer?.selfImprovement));
+  const [passingScore, setPassingScore] = useState(String(scorer?.threshold ?? 1));
+  const [samplingPct, setSamplingPct] = useState(String(scorer?.sampling_rate ?? 10));
+  const [selfImprovement, setSelfImprovement] = useState(Boolean(scorer?.self_improvement_enabled));
   const [problem, setProblem] = useState('');
 
-  const save = useAction((body: ScorerRequest) => {
+  const save = useAction((body: CreateScorerRequest) => {
     if (!scorer) return api.createScorer(factory.uid, body);
     // The name is the scorer's identity (and its folder); it is not changed here.
     const { name: _name, ...changes } = body;
-    // An emptied model means "back to the default"; say so explicitly, since omitting it would keep the old one.
-    return api.updateScorer(factory.uid, scorer.name, !body.model && scorer.model ? { ...changes, model: '' } : changes);
+    return api.updateScorer(factory.uid, scorer.scorer_uid, changes);
   });
 
   const setLabel = (index: number, change: Partial<LabelDraft>) =>
     setLabels((list) => list.map((l, i) => (i === index ? { ...l, ...change } : l)));
 
-  const setAgent = (agent: string, on: boolean, includeDescendants = false) =>
+  const setAgent = (uid: string, on: boolean, includeDescendants = false) =>
     setAgents((prev) => {
       const next = new Map(prev);
-      if (on) next.set(agent, includeDescendants);
-      else next.delete(agent);
+      if (on) next.set(uid, includeDescendants);
+      else next.delete(uid);
       return next;
     });
 
   const passing = parseUnit(passingScore);
 
-  const validate = (): ScorerRequest | string => {
+  const validate = (): CreateScorerRequest | string => {
     const trimmedName = name.trim();
     if (!trimmedName) return 'Give the scorer a name.';
-    if (!editing && factory.scorers.some((s) => s.name === trimmedName || s.slug === trimmedName)) return 'A scorer with this name already exists.';
+    if (!editing && scorers.some((s) => s.name === trimmedName)) return 'A scorer with this name already exists.';
     if (scopeMode === 'selected_agents' && agents.size === 0) return 'Pick at least one agent whose runs this scorer judges.';
     if (!rubric.trim()) return 'Write a rubric: it is the whole instruction the judge gets.';
     const cleaned = labels.map((l) => ({ value: l.value.trim(), description: l.description.trim(), score: parseUnit(l.score) }));
@@ -85,15 +109,17 @@ export function ScorerForm({ factory, scorer, onDone }: { factory: FactoryView; 
     if (!samplingPct.trim() || !Number.isFinite(pct) || pct < 0 || pct > 100) return 'The sample rate must be between 0 and 100%.';
     return {
       name: trimmedName,
-      description: description.trim() || undefined,
-      scopeMode,
-      agents: scopeMode === 'selected_agents' ? [...agents].map(([agent, includeDescendants]) => ({ name: agent, includeDescendants })) : undefined,
-      rubric: rubric.trim(),
-      labels: cleaned.map((l) => ({ value: l.value, ...(l.description ? { description: l.description } : {}), score: l.score ?? 0 })),
-      passingScore: passing,
-      samplingRate: pct,
-      model: model.trim() || undefined,
-      selfImprovement,
+      // `null` clears a description that was there before.
+      description: description.trim() || null,
+      scope_mode: scopeMode,
+      ...(scopeMode === 'selected_agents' ? { agents: [...agents].map(([uid, include_descendants]) => ({ uid, include_descendants })) } : {}),
+      scoring_prompt: rubric.trim(),
+      allowed_classifications: cleaned.map((l) => ({ value: l.value, ...(l.description ? { description: l.description } : {}), score: l.score ?? 0 })),
+      threshold: passing,
+      sampling_rate: pct,
+      // An empty id means "the default judge model"; it is sent so that an edit can go back to the default.
+      model_id: model.trim(),
+      self_improvement_enabled: selfImprovement,
     };
   };
 
@@ -105,9 +131,9 @@ export function ScorerForm({ factory, scorer, onDone }: { factory: FactoryView; 
       return;
     }
     setProblem('');
-    const updated = await save.run(body);
-    if (updated) {
-      upsert(updated);
+    const saved = await save.run(body);
+    if (saved) {
+      onSaved(saved);
       onDone();
     }
   };
@@ -140,26 +166,26 @@ export function ScorerForm({ factory, scorer, onDone }: { factory: FactoryView; 
           <label className="check">
             <input type="radio" name="scorer-scope" checked={scopeMode === 'task'} onChange={() => setScopeMode('task')} />
             <span>
-              Whole tasks <span className="muted">(a work item's entire run tree, judged once)</span>
+              Whole tasks <span className="muted">(a task's entire run tree, judged once)</span>
             </span>
           </label>
         </div>
         {scopeMode === 'selected_agents' &&
-          (factory.agents.length === 0 ? (
+          (agentOptions.length === 0 ? (
             <span className="muted">This factory defines no agents yet.</span>
           ) : (
             <ul className="agent-picks">
-              {factory.agents.map((a) => {
-                const picked = agents.has(a.name);
+              {agentOptions.map((a) => {
+                const picked = agents.has(a.uid);
                 return (
-                  <li key={a.name}>
+                  <li key={a.uid}>
                     <label className="check">
-                      <input type="checkbox" checked={picked} onChange={(e) => setAgent(a.name, e.target.checked)} />
+                      <input type="checkbox" checked={picked} onChange={(e) => setAgent(a.uid, e.target.checked)} />
                       <code>{a.name}</code>
                     </label>
                     {picked && (
                       <label className="check muted">
-                        <input type="checkbox" checked={agents.get(a.name) ?? false} onChange={(e) => setAgent(a.name, true, e.target.checked)} />
+                        <input type="checkbox" checked={agents.get(a.uid) ?? false} onChange={(e) => setAgent(a.uid, true, e.target.checked)} />
                         and the runs it starts
                       </label>
                     )}
@@ -174,7 +200,6 @@ export function ScorerForm({ factory, scorer, onDone }: { factory: FactoryView; 
         <div className="field">
           <span className="field__label">Judge model</span>
           <ModelPicker value={model} onChange={setModel} models={models} label="Judge model" emptyLabel="Default judge model" />
-          {info.error && <span className="field__hint field__hint--warn">Could not load the model list; leave empty for the default or type a model id.</span>}
         </div>
         <div className="form__row">
           <label className="field">
@@ -265,7 +290,7 @@ export function ScorerForm({ factory, scorer, onDone }: { factory: FactoryView; 
           {problem}
         </p>
       )}
-      <ApiProblems error={save.error} />
+      <ApiProblems error={save.error} factoryUid={factory.uid} />
       <div className="form__actions">
         <button type="submit" className="btn btn--sm btn--primary" disabled={save.busy}>
           {save.busy ? 'Saving…' : editing ? 'Save scorer' : 'Create scorer'}

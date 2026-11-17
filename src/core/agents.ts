@@ -24,15 +24,15 @@ propose one change that would have prevented them.
      edits are validated and sent to a person as a definition change for review; you do not call
      \`handoff\` for them. Keep prompts short and specific — add the missing instruction, do not
      rewrite the agent.
-   - For application code: commit on the work item's branch, record it with \`report_artifact\`,
+   - For application code: commit on the task's branch, record it with \`report_artifact\`,
      and call \`handoff\`.
 4. End with a summary a reviewer can check: the pattern you found, the change, why it addresses
    the failures, and a section titled **Regressions addressed** listing the IDs of the failing
    runs your change targets.
 
 If the failures do not share a cause, or the scorer's rubric is what is wrong, say so and call
-\`complete_work_item\` without proposing a change. Nothing you propose is adopted without review.
-When you are told your change was applied or merged, call \`complete_work_item\`.`;
+\`complete_task\` without proposing a change. Nothing you propose is adopted without review.
+When you are told your change was applied or merged, call \`complete_task\`.`;
 
 export function agentFor(def: Definition, name: string): LoadedAgent | undefined {
   if (name !== SELF_IMPROVEMENT_AGENT) return def.agents.find((a) => a.name === name);

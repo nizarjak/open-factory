@@ -4,37 +4,38 @@
  */
 import { useState, type FormEvent } from 'react';
 import { Link, Navigate } from 'react-router-dom';
-import type { BenchmarkRun, BenchmarkSuiteView, FactoryView } from '../types';
-import { CORRECTNESS_SCORER } from '../types';
+import type { AgentResponse, BenchmarkRun, BenchmarkSuite, BenchmarkSuiteDetail, Factory } from '../types';
 import { api } from '../api/api';
 import { ApiProblems } from '../components/Diagnostics';
 import { Icon } from '../components/Icon';
+import { ManagedInGitHubNotice } from '../components/ManagedNotice';
 import { BenchmarkStatePill } from '../components/StatePill';
 import { Async, EmptyState, ErrorState, Loading, Page, PageHeader, Section, TimeAgo } from '../components/ui';
 import { useAction } from '../hooks/useAction';
 import { useDebouncedCallback, useTitle } from '../hooks/misc';
 import { useApi } from '../hooks/useApi';
 import { useUrlState } from '../hooks/useUrlState';
-import { bestOverall, normalizeRunDetail, normalizeSuite } from '../lib/benchmarks';
+import { bestConfigurationUid, configurationMetrics, configurationName, CORRECTNESS_NAME, normalizeRunData, normalizeSuite } from '../lib/benchmarks';
 import { formatPercent, plural } from '../lib/format';
 import { useLiveEvent } from '../live/hooks';
-import { useFactories } from '../state/factories';
+import { isManagedInGitHub } from '../state/factories';
 import { BenchmarkRunView } from './benchmarks/BenchmarkRunView';
 import { benchmarkRunLink, suiteLink } from './benchmarks/RunsTable';
 import { SuiteDetail } from './benchmarks/SuiteDetail';
-import { useFactory } from './FactoryLayout';
+import { useDefinition, useFactory } from './FactoryLayout';
 
-function NewSuiteForm({ factory, onCreated, onCancel }: { factory: FactoryView; onCreated: (suite: BenchmarkSuiteView) => void; onCancel: () => void }) {
+function NewSuiteForm({ factory, agents, onCreated, onCancel }: { factory: Factory; agents: readonly AgentResponse[]; onCreated: (suite: BenchmarkSuiteDetail) => void; onCancel: () => void }) {
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [scope, setScope] = useState<'agent' | 'task'>('agent');
+  /** UID of the agent the suite evaluates. */
   const [agent, setAgent] = useState('');
   const [problem, setProblem] = useState('');
   const create = useAction(() =>
     api.createBenchmark(factory.uid, {
       name: name.trim(),
       ...(description.trim() ? { description: description.trim() } : {}),
-      ...(scope === 'task' ? { scopeMode: 'task' as const } : { agent }),
+      ...(scope === 'task' ? { scope_mode: 'task' as const } : { agent_uid: agent }),
     }),
   );
 
@@ -80,9 +81,9 @@ function NewSuiteForm({ factory, onCreated, onCancel }: { factory: FactoryView; 
         {scope === 'agent' && (
           <select className="input input--narrow" aria-label="Agent to evaluate" value={agent} onChange={(e) => setAgent(e.target.value)}>
             <option value="">Choose an agent</option>
-            {factory.agents.map((a) => (
-              <option key={a.name} value={a.name}>
-                {a.name} ({a.agentType.toLowerCase()})
+            {agents.map((a) => (
+              <option key={a.uid} value={a.uid}>
+                {a.name} ({a.x_wf.agent_type.toLowerCase()})
               </option>
             ))}
           </select>
@@ -106,26 +107,28 @@ function NewSuiteForm({ factory, onCreated, onCancel }: { factory: FactoryView; 
   );
 }
 
-/** The best configuration of a suite's last run. Needs the run's results, so it loads them on its own. */
+/** The best configuration of a suite's last run. Needs the run's settings and results, so it loads them on its own. */
 function LastRunWinner({ factoryUid, run }: { factoryUid: string; run: BenchmarkRun }) {
-  const comparable = run.state === 'COMPLETED' && run.configurations.length >= 2;
-  const query = useApi(comparable ? `benchmark-run:${factoryUid}:${run.suite}:${run.id}` : null, async (signal) =>
-    normalizeRunDetail(await api.benchmarkRun(factoryUid, run.suite, run.id, signal)),
-  );
-  if (!comparable) return <span className="muted">—</span>;
+  const completed = run.state === 'completed';
+  const query = useApi(completed ? `benchmark-winner:${factoryUid}:${run.suite_uid}:${run.uid}` : null, async (signal) => {
+    const [detail, results] = await Promise.all([api.benchmarkRun(factoryUid, run.suite_uid, run.uid, signal), api.benchmarkResults(factoryUid, run.suite_uid, run.uid, signal)]);
+    return normalizeRunData({ run: detail, trials: [], results });
+  });
+  if (!completed) return <span className="muted">—</span>;
   if (!query.data) return <span className="muted">{query.error ? '—' : '…'}</span>;
-  const { results } = query.data;
-  const name = results.recommendations.find((r) => r.kind === 'overall')?.configuration ?? bestOverall(results.configurations)?.configuration;
-  if (!name) return <span className="muted">No clear winner</span>;
-  const overall = results.configurations.find((c) => c.configuration === name)?.overallMean;
+  const { run: detail, results } = query.data;
+  // One configuration has nothing to be the best of.
+  if (detail.details.configurations.length < 2) return <span className="muted">—</span>;
+  const uid = bestConfigurationUid(results);
+  if (!uid) return <span className="muted">No clear winner</span>;
   return (
     <span>
-      {name} <span className="muted num">{formatPercent(overall)}</span>
+      {configurationName(detail, uid)} <span className="muted num">{formatPercent(configurationMetrics(results, uid)?.overall_mean)}</span>
     </span>
   );
 }
 
-function SuitesTable({ suites, factoryUid }: { suites: BenchmarkSuiteView[]; factoryUid: string }) {
+function SuitesTable({ suites, factoryUid }: { suites: BenchmarkSuite[]; factoryUid: string }) {
   return (
     <div className="table-wrap">
       <table className="table">
@@ -141,50 +144,48 @@ function SuitesTable({ suites, factoryUid }: { suites: BenchmarkSuiteView[]; fac
           </tr>
         </thead>
         <tbody>
-          {suites.map((s) => (
-            <tr key={s.slug}>
-              <td>
-                <Link to={suiteLink(factoryUid, s.slug)} className="table__primary">
-                  {s.name}
-                </Link>
-                {s.description && <div className="muted">{s.description}</div>}
-              </td>
-              <td>
-                {s.scopeMode === 'task' ? (
-                  <span title={`Tasks enter through ${s.agent}`}>whole tasks</span>
-                ) : (
-                  <code>{s.agent}</code>
-                )}
-              </td>
-              <td className="num">{s.tasks.length === 0 ? <span className="over" title="A suite with no tasks cannot be run">0</span> : s.tasks.length}</td>
-              <td>
-                {s.lastRun ? (
-                  <Link to={benchmarkRunLink(factoryUid, s.lastRun)} className="last-run">
-                    <BenchmarkStatePill state={s.lastRun.state} />
-                    <TimeAgo ts={s.lastRun.createdAt} />
+          {suites.map((s) => {
+            const lastRun = s.x_wf.last_run;
+            const taskCount = s.x_wf.task_count;
+            return (
+              <tr key={s.uid}>
+                <td>
+                  <Link to={suiteLink(factoryUid, s.uid)} className="table__primary">
+                    {s.name}
                   </Link>
-                ) : (
-                  <span className="muted">Never run</span>
-                )}
-              </td>
-              <td>{s.lastRun ? <LastRunWinner factoryUid={factoryUid} run={s.lastRun} /> : <span className="muted">—</span>}</td>
-            </tr>
-          ))}
+                  {s.description && <div className="muted">{s.description}</div>}
+                </td>
+                <td>{s.scope_mode === 'task' ? <span title={`Tasks enter through ${s.x_wf.agent_name}`}>whole tasks</span> : <code>{s.x_wf.agent_name}</code>}</td>
+                <td className="num">{taskCount === 0 ? <span className="over" title="A suite with no tasks cannot be run">0</span> : taskCount}</td>
+                <td>
+                  {lastRun ? (
+                    <Link to={benchmarkRunLink(factoryUid, lastRun)} className="last-run">
+                      <BenchmarkStatePill state={lastRun.state} />
+                      <TimeAgo ts={lastRun.created_at} />
+                    </Link>
+                  ) : (
+                    <span className="muted">Never run</span>
+                  )}
+                </td>
+                <td>{lastRun ? <LastRunWinner factoryUid={factoryUid} run={lastRun} /> : <span className="muted">—</span>}</td>
+              </tr>
+            );
+          })}
         </tbody>
       </table>
     </div>
   );
 }
 
-/** A link that names only the run (from a score, or a live event): find the suite it belongs to. */
-function RunResolver({ factoryUid, runId, suites }: { factoryUid: string; runId: string; suites: BenchmarkSuiteView[] }) {
-  const slugs = suites.map((s) => s.slug);
-  const query = useApi(`benchmark-run-suite:${factoryUid}:${runId}:${slugs.join(',')}`, async (signal) => {
-    const known = suites.find((s) => s.lastRun?.id === runId);
-    if (known) return known.slug;
-    for (const slug of slugs) {
-      const res = await api.benchmarkRuns(factoryUid, slug, signal);
-      if ((res.runs ?? []).some((r) => r.id === runId)) return slug;
+/** A link that names only the run (from a live event, or an old URL): find the suite it belongs to. */
+function RunResolver({ factoryUid, runId, suites }: { factoryUid: string; runId: string; suites: BenchmarkSuite[] }) {
+  const uids = suites.map((s) => s.uid);
+  const query = useApi(`benchmark-run-suite:${factoryUid}:${runId}:${uids.join(',')}`, async (signal) => {
+    const known = suites.find((s) => s.x_wf.last_run?.uid === runId);
+    if (known) return known.uid;
+    for (const uid of uids) {
+      const runs = await api.benchmarkRuns(factoryUid, uid, signal);
+      if (runs.some((r) => r.uid === runId)) return uid;
     }
     return '';
   });
@@ -196,37 +197,31 @@ function RunResolver({ factoryUid, runId, suites }: { factoryUid: string; runId:
       </EmptyState>
     );
   }
-  return <Navigate replace to={benchmarkRunLink(factoryUid, { id: runId, suite: query.data })} />;
+  return <Navigate replace to={benchmarkRunLink(factoryUid, { uid: runId, suite_uid: query.data })} />;
 }
 
 export function BenchmarksPage() {
   const factory = useFactory();
-  const { refetch: refetchFactories } = useFactories();
+  const { agents } = useDefinition();
+  const readOnly = isManagedInGitHub(factory);
   const [params, update] = useUrlState();
-  const suiteSlug = params.get('suite') ?? '';
+  const suiteUid = params.get('suite') ?? '';
   const runId = params.get('run') ?? '';
   // A suite or run view names the page itself.
-  useTitle(suiteSlug || runId ? null : `Benchmarks · ${factory.name}`);
+  useTitle(suiteUid || runId ? null : `Benchmarks · ${factory.name}`);
   const [creating, setCreating] = useState(false);
 
-  const query = useApi(`benchmarks:${factory.uid}`, async (signal) => ((await api.benchmarks(factory.uid, signal)).suites ?? []).map(normalizeSuite));
+  const query = useApi(`benchmarks:${factory.uid}`, async (signal) => (await api.benchmarks(factory.uid, signal)).map(normalizeSuite));
   const refetchSoon = useDebouncedCallback(query.refetch, 1200);
   useLiveEvent((event) => {
-    if ((event.type === 'benchmark' && event.factoryUid === factory.uid) || (event.type === 'factory' && event.uid === factory.uid)) refetchSoon();
+    // Suites live in the definition; their last run changes with every benchmark event.
+    if ((event.type === 'benchmark' && event.factory_uid === factory.uid) || (event.type === 'factory' && event.uid === factory.uid)) refetchSoon();
   });
-  const { setData } = query;
 
-  // Suites live in the definition, so the factory (sidebar, dashboard count) changes with them.
-  const onSuiteChanged = (suite: BenchmarkSuiteView) => {
-    const fresh = normalizeSuite(suite);
-    setData((list) => (list.some((s) => s.slug === fresh.slug) ? list.map((s) => (s.slug === fresh.slug ? { ...fresh, lastRun: fresh.lastRun ?? s.lastRun } : s)) : [...list, fresh]));
-    refetchFactories();
-  };
-
-  if (runId && suiteSlug) {
+  if (runId && suiteUid) {
     return (
       <Page wide>
-        <BenchmarkRunView key={runId} factory={factory} suite={suiteSlug} runId={runId} />
+        <BenchmarkRunView key={runId} factory={factory} suite={suiteUid} runId={runId} />
       </Page>
     );
   }
@@ -241,42 +236,19 @@ export function BenchmarksPage() {
     );
   }
 
-  if (suiteSlug) {
+  if (suiteUid) {
     return (
       <Page wide>
-        <Async query={query} label="Loading suite">
-          {(suites) => {
-            const suite = suites.find((s) => s.slug === suiteSlug);
-            if (!suite) {
-              return (
-                <EmptyState
-                  icon="scale"
-                  title="That suite does not exist"
-                  action={
-                    <button type="button" className="btn btn--sm" onClick={() => update({ suite: null })}>
-                      All suites
-                    </button>
-                  }
-                >
-                  No benchmark suite named <code>{suiteSlug}</code> is defined in this factory.
-                </EmptyState>
-              );
-            }
-            return (
-              <SuiteDetail
-                key={suite.slug}
-                factory={factory}
-                suite={suite}
-                onChanged={onSuiteChanged}
-                onDeleted={() => {
-                  setData((list) => list.filter((s) => s.slug !== suite.slug));
-                  refetchFactories();
-                  update({ suite: null });
-                }}
-              />
-            );
+        <SuiteDetail
+          key={suiteUid}
+          factory={factory}
+          suiteUid={suiteUid}
+          onChanged={query.refetch}
+          onDeleted={() => {
+            query.refetch();
+            update({ suite: null });
           }}
-        </Async>
+        />
       </Page>
     );
   }
@@ -288,27 +260,30 @@ export function BenchmarksPage() {
         title="Benchmarks"
         meta={
           <span className="muted">
-            A suite is a set of fixed tasks. A run executes every task under each configuration you want to compare, then judges each trial with {CORRECTNESS_SCORER}{' '}
+            A suite is a set of fixed tasks. A run executes every task under each configuration you want to compare, then judges each trial with {CORRECTNESS_NAME}{' '}
             and your scorers.
           </span>
         }
         actions={
-          !creating && (
+          !creating &&
+          !readOnly && (
             <button type="button" className="btn btn--sm" onClick={() => setCreating(true)}>
               <Icon name="plus" size={14} /> New suite
             </button>
           )
         }
       />
-      {creating && (
+      <ManagedInGitHubNotice factory={factory}>Benchmark suites and their tasks are part of the definition and cannot be changed here; running them still works.</ManagedInGitHubNotice>
+      {creating && !readOnly && (
         <Section title="New suite">
           <NewSuiteForm
             factory={factory}
+            agents={agents}
             onCancel={() => setCreating(false)}
             onCreated={(suite) => {
-              onSuiteChanged(suite);
+              query.refetch();
               setCreating(false);
-              update({ suite: suite.slug }, { push: true });
+              update({ suite: suite.uid }, { push: true });
             }}
           />
         </Section>
@@ -321,9 +296,11 @@ export function BenchmarksPage() {
                 icon="scale"
                 title="No benchmark suites yet"
                 action={
-                  <button type="button" className="btn btn--sm" onClick={() => setCreating(true)}>
-                    <Icon name="plus" size={14} /> New suite
-                  </button>
+                  !readOnly && (
+                    <button type="button" className="btn btn--sm" onClick={() => setCreating(true)}>
+                      <Icon name="plus" size={14} /> New suite
+                    </button>
+                  )
                 }
               >
                 Create a suite, add a few tasks from runs that went well, and run it whenever you change a model, a harness or a prompt to see what that did to quality,

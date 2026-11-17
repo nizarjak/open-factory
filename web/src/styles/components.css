@@ -1,4 +1,4 @@
-/* Shared components: tracker, thread, attention, artifacts, diff, runs, timeline, charts. */
+/* Shared components: tracker, thread, notifications, artifacts, diff, runs, timeline, charts. */
 
 /* ---------------------------------------------------------------- stage tracker */
 
@@ -225,7 +225,7 @@
   font-size: 11.5px;
 }
 
-/* ---------------------------------------------------------------- attention */
+/* ---------------------------------------------------------------- notifications */
 
 .attn-panel {
   display: flex;
@@ -1080,6 +1080,13 @@ details[open] > summary .tl__caret {
 .daily {
   position: relative;
   border-radius: var(--radius-sm);
+}
+
+/* A sentence under a chart saying how to read it. */
+.chart-note {
+  margin: 10px 0 0;
+  color: var(--text-3);
+  font-size: 12px;
 }
 
 .daily__svg {

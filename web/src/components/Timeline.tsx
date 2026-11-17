@@ -29,7 +29,7 @@ function ToolRow({ item, active }: { item: Extract<TimelineItem, { kind: 'tool' 
   const call = item.call.tool;
   const result = item.result?.tool;
   const output = result?.output ?? call?.output ?? item.result?.text;
-  const isError = Boolean(result?.isError ?? call?.isError);
+  const isError = Boolean(result?.is_error ?? call?.is_error);
   const done = item.result !== undefined || call?.output !== undefined;
   const summary = summarizeToolInput(call?.input);
   return (

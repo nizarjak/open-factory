@@ -1,0 +1,55 @@
+# A control plane on Postgres with two workers. Not yet run anywhere: see ROADMAP "Still unverified".
+#
+#   WF_API_KEY=... WF_WORKER_TOKEN=... ANTHROPIC_API_KEY=... docker compose -f deploy/docker-compose.yml up --build
+#
+# The control plane keeps definitions, evidence files and its secrets key under /data, so that
+# volume has to survive restarts as well as the database.
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: factory
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-factory}
+      POSTGRES_DB: factory
+    volumes:
+      - db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U factory"]
+      interval: 5s
+      retries: 10
+
+  server:
+    build: ..
+    command: ["serve"]
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      # Agents run on the workers below, not in the control plane.
+      WF_EMBEDDED_WORKER: "false"
+      WF_DATABASE_URL: postgres://factory:${POSTGRES_PASSWORD:-factory}@db:5432/factory
+      WF_PUBLIC_URL: ${WF_PUBLIC_URL:-http://localhost:4400}
+      WF_API_KEY: ${WF_API_KEY:?set an API key}
+      WF_WORKER_TOKEN: ${WF_WORKER_TOKEN:?set a worker token}
+    ports:
+      - "4400:4400"
+    volumes:
+      - data:/data
+      - ../factories:/factory:ro
+
+  worker:
+    build: ..
+    command: ["worker", "--server", "http://server:4400"]
+    depends_on: [server]
+    deploy:
+      replicas: 2
+    environment:
+      WF_WORKER_TOKEN: ${WF_WORKER_TOKEN:?set a worker token}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    volumes:
+      - workspaces:/data
+
+volumes:
+  db:
+  data:
+  workspaces:

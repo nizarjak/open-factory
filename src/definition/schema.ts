@@ -252,6 +252,20 @@ export const scorerSchema = z
   });
 export type ScorerDoc = z.infer<typeof scorerSchema>;
 
+const concreteModel = z.string().min(1);
+/** `routers/<name>.yaml`: a factory-owned model router, usable wherever a model is accepted. */
+export const routerSchema = z.discriminatedUnion('type', [
+  z.strictObject({
+    name: z.string().min(1).optional(), type: z.literal('complexity'), default: concreteModel,
+    routing: z.strictObject({ easy: concreteModel.nullable().optional(), medium: concreteModel.nullable().optional(), hard: concreteModel.nullable().optional() }).nullable().optional(),
+  }),
+  z.strictObject({
+    name: z.string().min(1).optional(), type: z.literal('prompt'), default: concreteModel,
+    routing: z.array(z.strictObject({ description: z.string().min(1), model: concreteModel })).nullable().optional(),
+  }),
+]);
+export type RouterDoc = z.infer<typeof routerSchema>;
+
 export const SIGNATURE_SCHEMES = ['github', 'pagerduty', 'sentry', 'standard_webhooks', 'stripe', 'vercel'] as const;
 export const webhookSchema = z
   .strictObject({
@@ -330,15 +344,24 @@ export const PROVIDER_EVENTS: Record<string, string[]> = {
     'pull_request_synchronized', 'pull_request_review_requested', 'pull_request_review_submitted', 'push',
     'check_suite_completed', 'workflow_run_completed', 'commit_status', 'check_run_rerequested', 'check_suite_rerequested',
   ],
+  teams: ['app_mention', 'message_posted'],
+  gitlab: ['merge_request', 'bot_mentioned', 'push'],
+  azure_devops: [
+    'pull_request_created', 'pull_request_updated', 'pull_request_merged', 'pull_request_closed', 'pull_request_commented', 'pull_request_mentioned', 'push',
+    'work_item_created', 'work_item_assigned', 'work_item_labeled', 'work_item_mentioned',
+  ],
+  linear: ['issue_created', 'issue_labeled', 'issue_assigned', 'issue_state_changed', 'comment_created', 'agent_session_created'],
+  jira: ['issue_created', 'issue_labeled', 'status_changed', 'agent_session_created'],
+  slack: ['app_mention', 'message_dm', 'message_im', 'message_mpim', 'message_posted', 'reaction_added', 'member_joined_channel'],
   schedule: ['cron_fired'],
   webhook: ['received'],
   factory: ['work_item_stage_changed'],
 };
 /** Recognised providers whose integrations are not implemented here. */
-export const UNCONNECTED_PROVIDERS = ['slack', 'linear', 'jira', 'teams', 'gitlab', 'azure_devops'];
+export const UNCONNECTED_PROVIDERS: string[] = [];
 
 /** Definition fields that validate but have no effect on this server (reported as warnings). */
 export const UNSUPPORTED_FACTORY_FIELDS = [
-  'credentialStrategy', 'restrictFollowupsToStarter', 'allowServiceAccountFollowups', 'networkPolicy', 'cloudProviders',
+  'credentialStrategy', 'cloudProviders',
   'providers', 'benchmarkRepoSubstitutions',
 ] as const;

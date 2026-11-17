@@ -1,5 +1,5 @@
-import type { Run, Source } from '../types';
-import { ACTIVE_RUN_STATES } from '../types';
+import type { RunItem, RunSourceType } from '../types';
+import { ACTIVE_RUN_STATES, WORKING_RUN_STATES } from '../types';
 
 export const DASH = '—';
 
@@ -84,17 +84,35 @@ export function formatPercent(ratio: number | null | undefined): string {
   return `${Math.round(ratio * 100)}%`;
 }
 
-export function isActiveRun(run: Pick<Run, 'state'>): boolean {
+/** Queued, running, or waiting on a person: anything that has not ended. */
+export function isActiveRun(run: Pick<RunItem, 'state'>): boolean {
   return ACTIVE_RUN_STATES.includes(run.state);
 }
 
-/** Wall-clock duration of a run so far (or in total once it ended). */
-export function runDurationMs(run: Run, now: number): number | undefined {
-  const start = parseTime(run.startedAt);
+/** An agent is working or about to, as opposed to the run waiting for a person (BLOCKED). */
+export function isWorkingRun(run: Pick<RunItem, 'state'>): boolean {
+  return WORKING_RUN_STATES.includes(run.state);
+}
+
+/** Wall-clock duration of a run so far (or in total once it ended). A blocked run's clock stops at its last update. */
+export function runDurationMs(run: RunItem, now: number): number | undefined {
+  const start = parseTime(run.started_at);
   if (start === undefined) return undefined;
-  const end = parseTime(run.endedAt) ?? (isActiveRun(run) ? now : parseTime(run.updatedAt));
+  const end = parseTime(run.finished_at) ?? (isWorkingRun(run) ? now : parseTime(run.updated_at));
   if (end === undefined) return undefined;
   return Math.max(0, end - start);
+}
+
+/** `1h 4m` for a number of seconds (metrics report latencies in seconds). */
+/** Milliseconds of an ISO 8601 duration as the API writes it (`PT1H2M3S`, `PT4.5S`); `undefined` when it is not one. */
+export function parseIsoDuration(value: string | null | undefined): number | undefined {
+  const m = value ? /^PT(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?$/.exec(value) : null;
+  if (!m || (m[1] === undefined && m[2] === undefined && m[3] === undefined)) return undefined;
+  return (Number(m[1] ?? 0) * 3600 + Number(m[2] ?? 0) * 60 + Number(m[3] ?? 0)) * 1000;
+}
+
+export function formatSeconds(seconds: number | null | undefined): string {
+  return seconds == null ? DASH : formatDuration(seconds * 1000);
 }
 
 /** Long opaque ids are shortened for display; the full id stays in `title`. */
@@ -108,17 +126,33 @@ export function titleCase(s: string): string {
   return lower.charAt(0).toUpperCase() + lower.slice(1);
 }
 
-export function describeSource(source: Source | undefined): string {
+const SOURCE_LABEL: Partial<Record<RunSourceType, string>> = {
+  WEB_APP: 'Web app',
+  API: 'API',
+  CLI: 'CLI',
+  MCP: 'MCP',
+  LOCAL: 'Local',
+  SLACK: 'Slack',
+  TEAMS: 'Microsoft Teams',
+  LINEAR: 'Linear',
+  JIRA: 'Jira',
+  SCHEDULED_AGENT: 'Schedule',
+  GITHUB_ACTION: 'GitHub Action',
+  GITHUB_WEBHOOK: 'GitHub',
+  GITLAB_WEBHOOK: 'GitLab',
+  AZURE_DEVOPS_WEBHOOK: 'Azure DevOps',
+  CUSTOM_WEBHOOK: 'Webhook',
+  SELF_IMPROVEMENT: 'Self-improvement',
+  ORCHESTRATION: 'Started by an agent',
+  BENCHMARK_TRIAL: 'Benchmark trial',
+  RUN_SCORER: 'Scorer',
+  AUTOFIX: 'Autofix',
+};
+
+/** Where a task or run came from, in words. */
+export function describeSource(source: RunSourceType | undefined): string {
   if (!source) return DASH;
-  const parts: string[] = [];
-  if (source.kind === 'automation') {
-    parts.push(source.automation ? `automation ${source.automation}` : 'automation');
-    if (source.provider) parts.push([source.provider, source.event].filter(Boolean).join(' '));
-  } else {
-    parts.push(source.kind);
-  }
-  if (source.actor) parts.push(`by ${source.actor}`);
-  return parts.join(' · ');
+  return SOURCE_LABEL[source] ?? titleCase(source);
 }
 
 export function plural(n: number, one: string, many = `${one}s`): string {
@@ -145,10 +179,16 @@ export function prettyJson(value: unknown): string {
   }
 }
 
-export function upsertById<T extends { id: string | number }>(list: readonly T[], item: T, prepend = false): T[] {
-  const i = list.findIndex((x) => x.id === item.id);
+/** Replaces the item with the same key, or adds it (at the end unless `prepend`). */
+export function upsertBy<T>(list: readonly T[], item: T, keyOf: (x: T) => string | number, prepend = false): T[] {
+  const key = keyOf(item);
+  const i = list.findIndex((x) => keyOf(x) === key);
   if (i === -1) return prepend ? [item, ...list] : [...list, item];
   const next = list.slice();
   next[i] = item;
   return next;
+}
+
+export function upsertById<T extends { id: string | number }>(list: readonly T[], item: T, prepend = false): T[] {
+  return upsertBy(list, item, (x) => x.id, prepend);
 }

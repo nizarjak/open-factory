@@ -7,23 +7,25 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import type { CleanupTask, TurnTask } from '../core/task.js';
+import type { Config } from '../config.js';
+import type { CleanupJob, TurnJob } from '../core/job.js';
+import { launch } from './sandbox.js';
 import type { DefinitionFile } from '../core/types.js';
 import { readDefinitionDir } from '../definition/load.js';
 
 const exec = promisify(execFile);
 export const git = async (cwd: string, ...args: string[]) => (await exec('git', args, { cwd, maxBuffer: 32 * 1024 * 1024 })).stdout.trim();
 
-export const workspaceDir = (dataDir: string, workItemId: string) => path.join(dataDir, 'workspaces', workItemId);
+export const workspaceDir = (dataDir: string, workspaceId: string) => path.join(dataDir, 'workspaces', workspaceId);
 
-/** Creates (or reuses) the workspace for the task's work item and returns its directory. */
-export async function prepareWorkspace(task: TurnTask, dataDir: string, log: (text: string) => void): Promise<string> {
-  const root = workspaceDir(dataDir, task.workItemId);
+/** Creates (or reuses) the workspace for the job's work item and returns its directory. */
+export async function prepareWorkspace(job: TurnJob, dataDir: string, log: (text: string) => void, cfg?: Config): Promise<string> {
+  const root = workspaceDir(dataDir, job.workspaceId);
   const meta = path.join(root, '.factory');
   fs.mkdirSync(meta, { recursive: true });
-  const { branch } = task.workspace;
+  const { branch } = job.workspace;
 
-  for (const repo of task.workspace.repositories) {
+  for (const repo of job.workspace.repositories) {
     const dest = path.join(root, repo.name);
     if (fs.existsSync(path.join(dest, '.git'))) continue;
     if (repo.path && fs.existsSync(repo.path)) {
@@ -32,7 +34,8 @@ export async function prepareWorkspace(task: TurnTask, dataDir: string, log: (te
       await git(repo.path, 'worktree', 'add', ...(exists ? [dest, branch] : ['-b', branch, dest, ...(repo.ref ? [repo.ref] : [])]));
       log(`Checked out ${repo.owner}/${repo.name} from ${repo.path} on branch ${branch}${repo.ref ? ` at ${repo.ref.slice(0, 12)}` : ''}`);
     } else if (repo.url) {
-      await exec('git', ['clone', '--quiet', repo.url, dest], { maxBuffer: 32 * 1024 * 1024 });
+      // The job's environment carries the factory's GitHub credentials, when it has any.
+      await exec('git', ['clone', '--quiet', repo.url, dest], { maxBuffer: 32 * 1024 * 1024, env: { ...process.env, ...job.env } });
       await git(dest, 'checkout', '-b', branch, ...(repo.ref ? [repo.ref] : []));
       log(`Cloned ${repo.url} on branch ${branch}${repo.ref ? ` at ${repo.ref.slice(0, 12)}` : ''}`);
     } else {
@@ -43,7 +46,7 @@ export async function prepareWorkspace(task: TurnTask, dataDir: string, log: (te
   }
 
   // Skills are written where both generic agents (.agents) and Claude Code (.claude) look for them.
-  for (const skill of task.workspace.skills) {
+  for (const skill of job.workspace.skills) {
     for (const dir of ['.agents', '.claude']) {
       for (const f of skill.files) {
         const dest = path.join(root, dir, 'skills', skill.name, f.path);
@@ -61,7 +64,7 @@ export async function prepareWorkspace(task: TurnTask, dataDir: string, log: (te
     // Nobody has edited the checkout, so refresh it to the definition as it is now.
     for (const dir of [defDir, baseDir]) {
       fs.rmSync(dir, { recursive: true, force: true });
-      for (const f of task.workspace.definition) {
+      for (const f of job.workspace.definition) {
         const dest = path.join(dir, f.path);
         fs.mkdirSync(path.dirname(dest), { recursive: true });
         fs.writeFileSync(dest, f.content);
@@ -70,11 +73,13 @@ export async function prepareWorkspace(task: TurnTask, dataDir: string, log: (te
   }
 
   const marker = path.join(meta, 'setup-done');
-  if (task.workspace.setupCommands.length && !fs.existsSync(marker)) {
-    for (const cmd of task.workspace.setupCommands) {
+  if (job.workspace.setupCommands.length && !fs.existsSync(marker)) {
+    for (const cmd of job.workspace.setupCommands) {
       log(`Setup: ${cmd}`);
       try {
-        await exec('sh', ['-c', cmd], { cwd: root, env: { ...process.env, ...task.env }, maxBuffer: 32 * 1024 * 1024, timeout: 15 * 60_000 });
+        // Setup runs where the agent will: in the runner's container when the backend is sandboxed.
+        const how = cfg ? launch(cfg, job, root, 'sh', ['-c', cmd], job.env) : { command: 'sh', args: ['-c', cmd], env: job.env, cwd: root };
+        await exec(how.command, how.args, { cwd: how.cwd, env: { ...process.env, ...how.env }, maxBuffer: 32 * 1024 * 1024, timeout: 15 * 60_000 });
       } catch (e) {
         const err = e as { stderr?: string; message: string };
         throw new Error(`environment setup failed at \`${cmd}\`: ${(err.stderr || err.message).trim().slice(-800)}`);
@@ -136,13 +141,13 @@ async function computeDiff(root: string, repoNames: string[], limit: number): Pr
 }
 
 /** Removes a workspace, its worktrees and the branch created for it. */
-export async function cleanupWorkspace(task: CleanupTask, dataDir: string): Promise<void> {
-  const root = workspaceDir(dataDir, task.workItemId);
-  for (const repo of task.repositories) {
+export async function cleanupWorkspace(job: CleanupJob, dataDir: string): Promise<void> {
+  const root = workspaceDir(dataDir, job.workspaceId);
+  for (const repo of job.repositories) {
     if (!repo.path || !fs.existsSync(repo.path)) continue;
     await git(repo.path, 'worktree', 'remove', '--force', path.join(root, repo.name)).catch(() => undefined);
     await git(repo.path, 'worktree', 'prune').catch(() => undefined);
-    await git(repo.path, 'branch', '-D', task.branch).catch(() => undefined);
+    await git(repo.path, 'branch', '-D', job.branch).catch(() => undefined);
   }
   fs.rmSync(root, { recursive: true, force: true });
 }

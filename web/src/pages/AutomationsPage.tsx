@@ -1,19 +1,25 @@
 /** Automations (what starts runs without a human) and the custom webhooks that feed them. */
-import { useState, type FormEvent } from 'react';
+import { useState, type FormEvent, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
-import type { AutomationFire, AutomationView, FactoryView, TriggerView, WebhookDelivery, WebhookView } from '../types';
+import type { AutomationFire, AutomationView, DefinitionFile, FactoryDefinitionView, TriggerView, WebhookDelivery, WebhookView } from '../types';
 import { api, type SimulateEventRequest } from '../api/api';
-import { definitionLink } from '../components/Diagnostics';
+import { ApiProblems, definitionLink } from '../components/Diagnostics';
 import { Icon } from '../components/Icon';
+import { ManagedInGitHubNotice } from '../components/ManagedNotice';
 import { DeliveryPill, Pill } from '../components/StatePill';
 import { Async, CopyButton, EmptyState, FormError, JsonBlock, Loading, Page, PageHeader, Section, Tabs, TimeAgo, type TabDef } from '../components/ui';
 import { useAction } from '../hooks/useAction';
 import { useDebouncedCallback, useTitle } from '../hooks/misc';
 import { useApi } from '../hooks/useApi';
+import { fileAt, useDefinitionFiles } from '../hooks/useDefinitionFiles';
 import { useUrlState } from '../hooks/useUrlState';
-import { parseTime, shortId } from '../lib/format';
+import { parseTime, plural, shortId } from '../lib/format';
+import { joinFrontmatter, splitFrontmatter } from '../lib/frontmatter';
+import { describeCron } from '../lib/triggers';
 import { useLiveEvent } from '../live/hooks';
-import { useFactory } from './FactoryLayout';
+import { isManagedInGitHub } from '../state/factories';
+import { AutomationEditor } from './automations/AutomationEditor';
+import { useDefinition, useDefinitionControls, useFactory } from './FactoryLayout';
 
 type TabId = 'automations' | 'webhooks';
 
@@ -47,9 +53,10 @@ function Trigger({ trigger }: { trigger: TriggerView }) {
   return (
     <li className="trigger">
       <code className="trigger__text">{triggerParts(trigger).join(' · ')}</code>
-      {trigger.nextRunAt && (
+      {trigger.schedule && <span className="muted">{describeCron(trigger.schedule.cron)}</span>}
+      {trigger.next_run_at && (
         <span className="trigger__next">
-          <Icon name="clock" size={12} /> next run <TimeAgo ts={trigger.nextRunAt} />
+          <Icon name="clock" size={12} /> next run <TimeAgo ts={trigger.next_run_at} />
         </span>
       )}
     </li>
@@ -71,10 +78,10 @@ function FireRow({ fire }: { fire: AutomationFire }) {
         {fire.summary && <span className="fire__summary">{fire.summary}</span>}
       </span>
       <span className="fire__links">
-        {fire.workItemId && <Link to={`/work/${encodeURIComponent(fire.workItemId)}`}>work item</Link>}
-        {fire.runId && (
-          <Link to={`/runs/${encodeURIComponent(fire.runId)}`} title={fire.runId}>
-            run <code>{shortId(fire.runId)}</code>
+        {fire.task_uid && <Link to={`/tasks/${encodeURIComponent(fire.task_uid)}`}>task</Link>}
+        {fire.run_id && (
+          <Link to={`/runs/${encodeURIComponent(fire.run_id)}`} title={fire.run_id}>
+            run <code>{shortId(fire.run_id)}</code>
           </Link>
         )}
       </span>
@@ -82,18 +89,60 @@ function FireRow({ fire }: { fire: AutomationFire }) {
   );
 }
 
-function AutomationCard({ automation, factoryUid, fires }: { automation: AutomationView; factoryUid: string; fires: AutomationFire[] }) {
+/**
+ * Pausing is `enabled: false` in the automation's frontmatter. Only that one line is touched,
+ * so the rest of the file (comments included) stays exactly as written.
+ */
+function withEnabled(content: string, enabled: boolean): string {
+  const { frontmatter, body } = splitFrontmatter(content);
+  const line = `enabled: ${enabled}`;
+  const next = /^enabled:.*$/m.test(frontmatter) ? frontmatter.replace(/^enabled:.*$/m, line) : `${line}\n${frontmatter}`;
+  return joinFrontmatter(next, body);
+}
+
+type Saved = (file: DefinitionFile, view: FactoryDefinitionView) => void;
+
+function PauseToggle({ automation, file, factoryUid, readOnly, onSaved }: { automation: AutomationView; file: DefinitionFile | undefined; factoryUid: string; readOnly: boolean; onSaved: Saved }) {
+  const toggle = useAction(async () => {
+    if (!file) return undefined;
+    const next = { path: file.path, content: withEnabled(file.content, !automation.enabled) };
+    const view = await api.saveFiles(factoryUid, [next], [], `${automation.enabled ? 'Pause' : 'Resume'} automation ${automation.name}`);
+    onSaved(next, view);
+    return view;
+  });
+  return (
+    <>
+      <button
+        type="button"
+        className="btn btn--sm"
+        disabled={readOnly || !file || toggle.busy}
+        title={readOnly ? 'This definition is managed in GitHub' : automation.enabled ? 'Stop this automation from firing (sets enabled: false)' : 'Let this automation fire again'}
+        onClick={() => void toggle.run()}
+      >
+        <Icon name={automation.enabled ? 'pause' : 'play'} size={14} /> {toggle.busy ? 'Saving…' : automation.enabled ? 'Pause' : 'Resume'}
+      </button>
+      {toggle.error && <ApiProblems error={toggle.error} factoryUid={factoryUid} />}
+    </>
+  );
+}
+
+function AutomationCard({ automation, factoryUid, fires, toggle, onOpen }: { automation: AutomationView; factoryUid: string; fires: AutomationFire[]; toggle: ReactNode; onOpen: (view?: 'runs') => void }) {
   const triggers = automation.triggers ?? [];
   return (
-    <article className="def-card">
+    <article className={automation.enabled ? 'def-card' : 'def-card def-card--paused'}>
       <header className="def-card__head">
-        <h3 className="def-card__title">{automation.displayName || automation.name}</h3>
-        {automation.displayName && automation.displayName !== automation.name && <code>{automation.name}</code>}
-        {automation.enabled ? <Pill tone="ok">Enabled</Pill> : <Pill tone="muted">Disabled</Pill>}
+        <h3 className="def-card__title">
+          <button type="button" className="link-btn" onClick={() => onOpen()}>
+            {automation.display_name || automation.name}
+          </button>
+        </h3>
+        {automation.display_name && automation.display_name !== automation.name && <code>{automation.name}</code>}
+        {automation.enabled ? <Pill tone="ok">Enabled</Pill> : <Pill tone="muted">Paused</Pill>}
         <span className="def-card__spacer" />
-        <Link to={definitionLink(factoryUid, automation.file)} className="def-card__file">
-          <code>{automation.file}</code>
-        </Link>
+        {toggle}
+        <button type="button" className="btn btn--sm" onClick={() => onOpen()}>
+          <Icon name="edit" size={14} /> Edit
+        </button>
       </header>
       <div className="def-card__row">
         <span className="def-card__label">Starts</span>
@@ -122,8 +171,23 @@ function AutomationCard({ automation, factoryUid, fires }: { automation: Automat
         </details>
       )}
       <div className="def-card__row">
-        <span className="def-card__label">Last fired</span>
-        {fires.length === 0 ? <span className="muted">Not in recent history</span> : <TimeAgo ts={fires[0]?.ts} />}
+        <span className="def-card__label">Runs</span>
+        {fires.length === 0 ? (
+          <span className="muted">Not in recent history</span>
+        ) : (
+          <>
+            <button type="button" className="link-btn" onClick={() => onOpen('runs')}>
+              {plural(fires.length, 'recent fire')}
+            </button>
+            <span className="muted">
+              last <TimeAgo ts={fires[0]?.ts} />
+            </span>
+          </>
+        )}
+        <span className="def-card__spacer" />
+        <Link to={definitionLink(factoryUid, automation.file)} className="def-card__file">
+          <code>{automation.file}</code>
+        </Link>
       </div>
     </article>
   );
@@ -143,8 +207,8 @@ function parseJsonObject(text: string, label: string): Record<string, unknown> |
   return value as Record<string, unknown>;
 }
 
-function TestEventForm({ factory, onFired }: { factory: FactoryView; onFired: () => void }) {
-  const triggers = factory.automations.flatMap((a) => a.triggers ?? []);
+function TestEventForm({ factoryUid, automations, onFired }: { factoryUid: string; automations: readonly AutomationView[]; onFired: () => void }) {
+  const triggers = automations.flatMap((a) => a.triggers ?? []);
   const providers = [...new Set(triggers.map((t) => t.provider).filter(Boolean))];
   const [provider, setProvider] = useState(providers[0] ?? 'github');
   const events = [...new Set(triggers.filter((t) => t.provider === provider).map((t) => t.event).filter(Boolean))];
@@ -153,7 +217,7 @@ function TestEventForm({ factory, onFired }: { factory: FactoryView; onFired: ()
   const [payload, setPayload] = useState('');
   const [parseError, setParseError] = useState('');
   const [result, setResult] = useState<AutomationFire[] | undefined>(undefined);
-  const send = useAction((body: SimulateEventRequest) => api.simulateEvent(factory.uid, body));
+  const send = useAction((body: SimulateEventRequest) => api.simulateEvent(factoryUid, body));
 
   const onSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -263,7 +327,7 @@ function TestEventForm({ factory, onFired }: { factory: FactoryView; onFired: ()
 }
 
 function DeliveryRow({ delivery }: { delivery: WebhookDelivery }) {
-  const runs = delivery.startedRuns ?? [];
+  const runs = delivery.started_runs ?? [];
   return (
     <li className="delivery">
       <details>
@@ -272,7 +336,7 @@ function DeliveryRow({ delivery }: { delivery: WebhookDelivery }) {
           <DeliveryPill status={delivery.status} />
           <TimeAgo ts={delivery.ts} />
           {delivery.reason && <span className="delivery__reason">{delivery.reason}</span>}
-          {delivery.deliveryId && <code title="Delivery id">{delivery.deliveryId}</code>}
+          {delivery.delivery_id && <code title="Delivery id">{delivery.delivery_id}</code>}
           <span className="delivery__runs">{runs.length === 0 ? 'no runs started' : `${runs.length} run${runs.length === 1 ? '' : 's'} started`}</span>
         </summary>
         <div className="delivery__body">
@@ -304,9 +368,9 @@ function WebhookCard({ webhook, deliveries, loading }: { webhook: WebhookView; d
     // Keep the raw path.
   }
   const auth =
-    webhook.authMode === 'signature'
-      ? `Signed payload${webhook.signatureScheme ? ` (${webhook.signatureScheme})` : ''}`
-      : webhook.authMode === 'url_token'
+    webhook.auth_mode === 'signature'
+      ? `Signed payload${webhook.signature_scheme ? ` (${webhook.signature_scheme})` : ''}`
+      : webhook.auth_mode === 'url_token'
         ? 'Token in URL'
         : 'Shared token';
   return (
@@ -320,7 +384,7 @@ function WebhookCard({ webhook, deliveries, loading }: { webhook: WebhookView; d
         <code className="def-card__url">{webhook.path}</code>
         <CopyButton text={url} label="Copy URL" />
       </div>
-      {webhook.authMode === 'url_token' && (
+      {webhook.auth_mode === 'url_token' && (
         <div className="def-card__row">
           <span className="def-card__label" />
           <span className="muted">The secret token is part of the real URL and is not shown here.</span>
@@ -329,12 +393,12 @@ function WebhookCard({ webhook, deliveries, loading }: { webhook: WebhookView; d
       <div className="def-card__row">
         <span className="def-card__label">Auth</span>
         <span>{auth}</span>
-        <code>{webhook.authMode}</code>
+        <code>{webhook.auth_mode}</code>
       </div>
       <div className="def-card__row">
         <span className="def-card__label">Secret</span>
-        <code>{webhook.secretName || '—'}</code>
-        {webhook.secretConfigured ? (
+        <code>{webhook.secret_name || '—'}</code>
+        {webhook.secret_configured ? (
           <Pill tone="ok">Configured</Pill>
         ) : (
           <Pill tone="fail" title="Deliveries are rejected until this secret is set on the server">
@@ -342,10 +406,10 @@ function WebhookCard({ webhook, deliveries, loading }: { webhook: WebhookView; d
           </Pill>
         )}
       </div>
-      {webhook.deliveryIdHeader && (
+      {webhook.delivery_id_header && (
         <div className="def-card__row">
           <span className="def-card__label">Dedup header</span>
-          <code>{webhook.deliveryIdHeader}</code>
+          <code>{webhook.delivery_id_header}</code>
         </div>
       )}
       <div className="def-card__sub">
@@ -372,25 +436,47 @@ function byNewest<T extends { ts: string }>(a: T, b: T): number {
 
 export function AutomationsPage() {
   const factory = useFactory();
+  const definition = useDefinition();
+  const { automations, webhooks } = definition;
+  const { setDefinition } = useDefinitionControls();
+  const readOnly = isManagedInGitHub(factory);
   useTitle(`Automations · ${factory.name}`);
   const [params, update] = useUrlState();
   const tabs: TabDef<TabId>[] = [
-    { id: 'automations', label: 'Automations', count: factory.automations.length },
-    { id: 'webhooks', label: 'Webhooks', count: factory.webhooks.length },
+    { id: 'automations', label: 'Automations', count: automations.length },
+    { id: 'webhooks', label: 'Webhooks', count: webhooks.length },
   ];
   const tab = tabs.find((t) => t.id === params.get('tab'))?.id ?? 'automations';
+  // `?automation=<name>` opens one automation's editor; `new` starts one.
+  const openName = tab === 'automations' ? (params.get('automation') ?? '') : '';
+  const creating = openName === 'new' && !automations.some((a) => a.name === 'new');
+  const opened = creating ? undefined : automations.find((a) => a.name === openName);
+  const editing = creating || opened !== undefined;
+
+  const files = useDefinitionFiles(factory.uid, definition.loaded_at);
+  const integrations = useApi(editing ? 'integrations' : null, (signal) => api.integrations(signal));
+  const onSaved: Saved = (file, view) => {
+    // Show what was saved at once; the fresh listing follows the reloaded definition.
+    files.setData((list) => (list.some((f) => f.path === file.path) ? list.map((f) => (f.path === file.path ? file : f)) : [...list, file]));
+    setDefinition(view);
+  };
+  const toggleFor = (a: AutomationView) => <PauseToggle automation={a} file={fileAt(files.data, a.file)} factoryUid={factory.uid} readOnly={readOnly} onSaved={onSaved} />;
 
   const fires = useApi(`fires:${factory.uid}`, async (signal) => ((await api.automationFires(factory.uid, signal)).fires ?? []).sort(byNewest));
+  // The Runs tab of one automation reads that automation's own fires: the factory-wide list above
+  // holds only the 100 most recent of all automations, which a busy neighbour can fill.
+  const ownFires = useApi(opened ? `fires:${factory.uid}:${opened.name}` : null, async (signal) => ((await api.automationFires(factory.uid, signal, opened?.name)).fires ?? []).sort(byNewest));
   const deliveries = useApi(tab === 'webhooks' ? `deliveries:${factory.uid}` : null, async (signal) =>
     ((await api.webhookDeliveries(factory.uid, undefined, signal)).deliveries ?? []).sort(byNewest),
   );
-  // There is no live event for fires or deliveries; new runs are the best hint that one happened.
+  // There is no live event for fires or deliveries; a new top-level run is the best hint that one happened.
   const refetchSoon = useDebouncedCallback(() => {
     fires.refetch();
+    ownFires.refetch();
     deliveries.refetch();
   }, 1500);
   useLiveEvent((event) => {
-    if (event.type === 'run' && event.run.factoryUid === factory.uid && event.run.source?.kind === 'automation') refetchSoon();
+    if (event.type === 'run' && event.run.factory_uid === factory.uid && !event.run.parent_run_id) refetchSoon();
   });
 
   return (
@@ -399,33 +485,81 @@ export function AutomationsPage() {
         eyebrow={factory.name}
         title="Automations"
         meta={<span className="muted">Schedules, GitHub events and custom webhooks that start runs without anyone asking.</span>}
+        actions={
+          !editing &&
+          tab === 'automations' && (
+            <button type="button" className="btn btn--sm btn--primary" disabled={readOnly} onClick={() => update({ automation: 'new', view: null }, { push: true })}>
+              <Icon name="plus" size={14} /> New automation
+            </button>
+          )
+        }
       />
+      <ManagedInGitHubNotice factory={factory}>Automations are part of the definition, so they cannot be created, paused or edited here.</ManagedInGitHubNotice>
+      {editing ? (
+        <AutomationEditor
+          key={creating ? 'new' : opened?.name}
+          factory={factory}
+          definition={definition}
+          automation={opened}
+          file={opened ? fileAt(files.data, opened.file) : undefined}
+          filesLoading={files.data === undefined}
+          filesError={files.data === undefined ? files.error : undefined}
+          fires={opened ? ownFires.data : undefined}
+          firesLoading={ownFires.loading}
+          firesError={ownFires.data === undefined ? ownFires.error : undefined}
+          integrations={integrations.data}
+          presetAgent={creating ? (params.get('agent') ?? '') : ''}
+          readOnly={readOnly}
+          toggle={opened ? toggleFor(opened) : null}
+          onClose={() => update({ automation: null, view: null, agent: null }, { push: true })}
+          onFired={() => {
+            fires.refetch();
+            ownFires.refetch();
+          }}
+          onSaved={(name, file, view) => {
+            onSaved(file, view);
+            if (creating) update({ automation: name, view: null, agent: null });
+          }}
+          onDeleted={(view) => {
+            setDefinition(view);
+            update({ automation: null, view: null, agent: null });
+          }}
+        />
+      ) : (
+        <>
       <Tabs tabs={tabs} value={tab} onChange={(id) => update({ tab: id === 'automations' ? null : id })} label="Automation sections" />
       <div role="tabpanel" className="tab-panel">
         {tab === 'automations' ? (
           <>
-            {factory.automations.length === 0 ? (
+            {automations.length === 0 ? (
               <EmptyState
                 icon="bolt"
                 title="No automations defined"
                 action={
-                  <Link to={definitionLink(factory.uid)} className="btn btn--sm">
-                    Open Definition
-                  </Link>
+                  <button type="button" className="btn btn--sm" disabled={readOnly} onClick={() => update({ automation: 'new', view: null }, { push: true })}>
+                    <Icon name="plus" size={14} /> New automation
+                  </button>
                 }
               >
-                Create <code>automations/&lt;name&gt;/automation.md</code> with a trigger and a prompt to start runs from a schedule or an event.
+                An automation starts an agent from a schedule or an event. It is saved as <code>automations/&lt;name&gt;/automation.md</code>.
               </EmptyState>
             ) : (
               <div className="def-cards">
-                {factory.automations.map((a) => (
-                  <AutomationCard key={a.name} automation={a} factoryUid={factory.uid} fires={(fires.data ?? []).filter((f) => f.automation === a.name)} />
+                {automations.map((a) => (
+                  <AutomationCard
+                    key={a.name}
+                    automation={a}
+                    factoryUid={factory.uid}
+                    fires={(fires.data ?? []).filter((f) => f.automation === a.name)}
+                    toggle={toggleFor(a)}
+                    onOpen={(view) => update({ automation: a.name, view: view ?? null }, { push: true })}
+                  />
                 ))}
               </div>
             )}
 
             <Section title="Send test event">
-              <TestEventForm factory={factory} onFired={fires.refetch} />
+              <TestEventForm factoryUid={factory.uid} automations={automations} onFired={fires.refetch} />
             </Section>
 
             <Section title="Recent fires" count={fires.data?.length} flush>
@@ -446,7 +580,7 @@ export function AutomationsPage() {
               </Async>
             </Section>
           </>
-        ) : factory.webhooks.length === 0 ? (
+        ) : webhooks.length === 0 ? (
           <EmptyState
             icon="webhook"
             title="No webhooks defined"
@@ -470,7 +604,7 @@ export function AutomationsPage() {
               </div>
             )}
             <div className="def-cards">
-              {factory.webhooks.map((w) => (
+              {webhooks.map((w) => (
                 <WebhookCard
                   key={w.name}
                   webhook={w}
@@ -482,6 +616,8 @@ export function AutomationsPage() {
           </>
         )}
       </div>
+        </>
+      )}
     </Page>
   );
 }

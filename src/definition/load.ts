@@ -8,11 +8,12 @@ import path from 'node:path';
 import YAML from 'yaml';
 import type { z } from 'zod';
 import type { AgentType, DefinitionFile, Diagnostic } from '../core/types.js';
+import { builtinHosts } from '../core/network.js';
 import { validateCron } from './cron.js';
 import {
-  agentSchema, automationSchema, benchmarkSuiteSchema, benchmarkTaskSchema, factorySchema, runnerSchema, scorerSchema, selfImprovementAgentSchema, webhookSchema,
+  agentSchema, automationSchema, benchmarkSuiteSchema, benchmarkTaskSchema, factorySchema, routerSchema, runnerSchema, scorerSchema, selfImprovementAgentSchema, webhookSchema,
   PROVIDER_EVENTS, UNCONNECTED_PROVIDERS, UNSUPPORTED_FACTORY_FIELDS,
-  type AgentDoc, type AutomationDoc, type BenchmarkSuiteDoc, type BenchmarkTaskDoc, type FactoryDoc, type RunnerDoc, type ScorerDoc, type SelfImprovementAgentDoc, type WebhookDoc,
+  type AgentDoc, type AutomationDoc, type BenchmarkSuiteDoc, type BenchmarkTaskDoc, type FactoryDoc, type RunnerDoc, type ScorerDoc, type RouterDoc, type SelfImprovementAgentDoc, type WebhookDoc,
 } from './schema.js';
 
 /** Name of the platform-managed agent that investigates scorer failures. */
@@ -33,6 +34,7 @@ export interface LoadedAutomation { name: string; file: string; doc: AutomationD
 export interface LoadedRunner { name: string; file: string; doc: RunnerDoc }
 export interface LoadedScorer { slug: string; name: string; file: string; doc: ScorerDoc; rubric: string }
 export interface LoadedWebhook { name: string; file: string; doc: WebhookDoc }
+export interface LoadedRouter { name: string; file: string; doc: RouterDoc }
 export interface LoadedBenchmarkTask {
   slug: string;
   file: string;
@@ -49,6 +51,7 @@ export interface Definition {
   runners: LoadedRunner[];
   scorers: LoadedScorer[];
   webhooks: LoadedWebhook[];
+  routers: LoadedRouter[];
   benchmarks: LoadedBenchmarkSuite[];
   /** self-improvement/agent.md, when present. */
   selfImprovement?: { file: string; doc: SelfImprovementAgentDoc; guidance: string };
@@ -143,6 +146,7 @@ export function loadDefinition(files: DefinitionFile[]): LoadResult {
   const runners: LoadedRunner[] = [];
   const scorers: LoadedScorer[] = [];
   const webhooks: LoadedWebhook[] = [];
+  const routers: LoadedRouter[] = [];
   const suites: { slug: string; file: string; doc: BenchmarkSuiteDoc }[] = [];
   const benchTasks: (LoadedBenchmarkTask & { suite: string })[] = [];
   let selfImprovement: Definition['selfImprovement'];
@@ -192,11 +196,9 @@ export function loadDefinition(files: DefinitionFile[]): LoadResult {
         }
         benchTasks.push({ suite: m[1], slug: m[2], file: f.path, doc, refs });
       }
-    } else if (seg[0] === 'routers') {
-      if (!seenOther.has(seg[0])) {
-        seenOther.add(seg[0]);
-        warn('routers/', 'model routers are not implemented on this server; the files are kept but have no effect');
-      }
+    } else if ((m = /^routers\/([^/]+)\.ya?ml$/.exec(f.path))) {
+      const doc = parse(f.path, f.content, routerSchema);
+      if (doc) routers.push({ name: m[1], file: f.path, doc });
     }
   }
 
@@ -206,6 +208,11 @@ export function loadDefinition(files: DefinitionFile[]): LoadResult {
   const agentNames = new Set(agents.map((a) => a.name));
   const runnerNames = new Set(runners.map((r) => r.name));
   const webhookNames = new Set(webhooks.map((w) => w.name));
+  // A router's targets are concrete models: not Auto models, and not other routers.
+  for (const r of routers) {
+    const targets = [r.doc.default, ...(r.doc.type === 'prompt' ? (r.doc.routing ?? []).map((x) => x.model) : Object.values(r.doc.routing ?? {}).filter((x): x is string => !!x))];
+    for (const t of targets) if (/^auto(-|$)/.test(t) || routers.some((o) => o.name === t)) err(r.file, `"${t}" is not a concrete model; a router cannot target Auto models or other routers`);
+  }
   const foremen = agents.filter((a) => a.agentType === 'FOREMAN');
 
   if (agents.length === 0 && !diagnostics.some((d) => d.severity === 'error' && d.file.startsWith('agents/')))
@@ -239,7 +246,7 @@ export function loadDefinition(files: DefinitionFile[]): LoadResult {
     checkRunner(a.file, a.doc.runner);
     checkHarness(a.file, a.doc.harness);
     for (const s of a.doc.spawnableBy ?? []) if (!agentNames.has(s)) warn(a.file, `spawnableBy names unknown agent "${s}"`, 'spawnableBy');
-    if (a.doc.networkPolicy) warn(a.file, '`networkPolicy` is accepted but not enforced by this server', 'networkPolicy');
+    for (const ref of [a.doc.networkPolicy?.extends ?? []].flat()) if (!builtinHosts(ref)) warn(a.file, `no built-in network policy matches "${ref}"`, 'networkPolicy.extends');
   }
 
   for (const au of automations) {
@@ -325,7 +332,7 @@ export function loadDefinition(files: DefinitionFile[]): LoadResult {
   if (diagnostics.some((d) => d.severity === 'error')) return { diagnostics };
   return {
     diagnostics,
-    definition: { factory, agents, automations, runners, scorers, webhooks, benchmarks, selfImprovement, sharedSkills: skillsUnder('skills/', 'shared') },
+    definition: { factory, agents, automations, runners, scorers, webhooks, routers, benchmarks, selfImprovement, sharedSkills: skillsUnder('skills/', 'shared') },
   };
 }
 
@@ -339,25 +346,33 @@ export interface ResolvedExecution {
   runner?: string;
   secrets: string[];
   mcpServers: Record<string, unknown>;
+  /** The worker pool that must run this (`warp` and absent: any worker). */
+  workerHost?: string;
+  /** Where the harness's credentials come from; absent means the worker's own environment. */
+  auth?: { source: 'managedSecret' | 'workerEnvironment'; secretName?: string };
 }
 
-type ExecOverride = Pick<AgentDoc, 'model' | 'harness' | 'runner' | 'secrets' | 'mcpServers'>;
+type ExecOverride = Pick<AgentDoc, 'model' | 'harness' | 'runner' | 'secrets' | 'mcpServers' | 'workerHost'>;
 
 /** Applies agentDefaults -> agent -> automation inheritance. */
 export function resolveExecution(def: Definition, agent: LoadedAgent, automation?: LoadedAutomation): ResolvedExecution {
   const d = def.factory.agentDefaults;
-  let harness: { type: string; model: string; reasoningLevel?: string } = d.harness
-    ? { type: d.harness.type, model: d.harness.model, reasoningLevel: d.harness.reasoningLevel }
+  let harness: { type: string; model: string; reasoningLevel?: string; auth?: ResolvedExecution['auth'] } = d.harness
+    ? { type: d.harness.type, model: d.harness.model, reasoningLevel: d.harness.reasoningLevel, auth: d.harness.auth ?? undefined }
     : { type: 'oz', model: d.model! };
   let runner = d.runner ?? undefined;
+  let workerHost = d.workerHost || undefined;
   let secrets = d.secrets ?? [];
   let mcp: Record<string, unknown> = d.mcpServers ?? {};
 
   const apply = (o: ExecOverride) => {
     // A top-level `model` selects the platform's own agent harness, whatever was inherited.
     if (o.model != null) harness = { type: 'oz', model: o.model };
-    else if (o.harness != null) harness = { ...harness, ...Object.fromEntries(Object.entries(o.harness).filter(([k, v]) => k !== 'auth' && v != null)) };
+    // Credentials belong to the harness they were declared for: another harness type does not inherit them.
+    else if (o.harness != null) harness = { ...harness, ...(o.harness.type && o.harness.type !== harness.type ? { auth: undefined } : {}), ...Object.fromEntries(Object.entries(o.harness).filter(([, v]) => v != null)) } as typeof harness;
     if (o.runner !== undefined) runner = o.runner ?? undefined;
+    // `null` or an empty string clears an inherited host.
+    if (o.workerHost !== undefined) workerHost = o.workerHost || undefined;
     if (o.secrets != null) secrets = o.secrets;
     if (o.mcpServers != null) mcp = o.mcpServers;
   };
@@ -368,6 +383,8 @@ export function resolveExecution(def: Definition, agent: LoadedAgent, automation
     harness: harness.type === 'claude-code' ? 'claude' : harness.type,
     model: harness.model,
     effort: harness.reasoningLevel,
+    auth: harness.auth,
+    workerHost,
     runner,
     secrets: [...new Set([...(def.factory.secrets ?? []), ...secrets])],
     mcpServers: { ...(def.factory.mcpServers ?? {}), ...mcp },

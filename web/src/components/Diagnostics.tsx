@@ -1,6 +1,6 @@
 /** Definition problems, each linking to the offending file in the Definition editor. */
 import { Link } from 'react-router-dom';
-import type { Diagnostic, FactoryView } from '../types';
+import type { Diagnostic, Factory } from '../types';
 import { diagnosticsOf, type ApiError } from '../api/client';
 import { plural } from '../lib/format';
 import { Icon } from './Icon';
@@ -39,7 +39,7 @@ export function DiagnosticItem({ diagnostic, factoryUid, onOpenFile }: { diagnos
 
 /**
  * A failed mutation: the message, plus the definition problems when the server
- * refused with a 422 (in which case nothing was written).
+ * refused the change as invalid (in which case nothing was written).
  */
 export function ApiProblems({ error, factoryUid }: { error: ApiError | undefined | null; factoryUid?: string }) {
   if (!error) return null;
@@ -48,7 +48,7 @@ export function ApiProblems({ error, factoryUid }: { error: ApiError | undefined
     <div className="problems" role="alert">
       <p className="form-error">
         {error.message}
-        {error.status === 422 && diagnostics.length > 0 ? ' Nothing was written.' : ''}
+        {diagnostics.length > 0 && !/nothing was/i.test(error.message) ? ' Nothing was written.' : ''}
       </p>
       {diagnostics.length > 0 && (
         <ul className="diag-list">
@@ -62,19 +62,19 @@ export function ApiProblems({ error, factoryUid }: { error: ApiError | undefined
 }
 
 /** Prominent banner for a factory whose definition has problems. Renders nothing when clean. */
-export function DiagnosticsBanner({ factory }: { factory: FactoryView }) {
-  const diagnostics = factory.diagnostics ?? [];
-  if (factory.valid && diagnostics.length === 0) return null;
+export function DiagnosticsBanner({ factory, diagnostics }: { factory: Factory; diagnostics: readonly Diagnostic[] }) {
+  const valid = factory.x_wf.valid;
+  if (valid && diagnostics.length === 0) return null;
   const errors = diagnostics.filter((d) => d.severity === 'error').length;
   const warnings = diagnostics.length - errors;
-  const serious = !factory.valid || errors > 0;
+  const serious = !valid || errors > 0;
   return (
     <section className={serious ? 'diag-banner diag-banner--error' : 'diag-banner'} aria-label="Definition diagnostics">
       <div className="diag-banner__head">
         <Icon name="warning" />
         <strong>
-          {!factory.valid
-            ? 'The definition on disk is invalid. The last valid version is still running.'
+          {!valid
+            ? 'The latest definition is invalid. The last valid version is still running.'
             : serious
               ? 'The definition has errors.'
               : 'The definition has warnings.'}

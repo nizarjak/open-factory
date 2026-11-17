@@ -15,6 +15,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends git ca-certific
 # The `claude` harness shells out to Claude Code. Authenticate it with ANTHROPIC_API_KEY.
 ARG INSTALL_CLAUDE_CODE=true
 RUN if [ "$INSTALL_CLAUDE_CODE" = "true" ]; then npm install -g @anthropic-ai/claude-code; fi
+# The kubernetes worker backend starts task pods with kubectl.
+ARG INSTALL_KUBECTL=false
+ARG KUBECTL_VERSION=v1.31.0
+RUN if [ "$INSTALL_KUBECTL" = "true" ]; then apt-get update && apt-get install -y --no-install-recommends curl \
+    && curl -fsSL -o /usr/local/bin/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/$(dpkg --print-architecture)/kubectl" \
+    && chmod +x /usr/local/bin/kubectl && rm -rf /var/lib/apt/lists/*; fi
 WORKDIR /app
 COPY --from=build /app/package.json ./
 COPY --from=build /app/node_modules node_modules

@@ -1,18 +1,32 @@
 /** One benchmark run: progress, recommendations, the overall table with its trials, comparison chart, scorer grid. */
 import { Fragment, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import type { BenchmarkConfigurationResult, BenchmarkRunDetail, FactoryView } from '../../types';
+import type { BenchmarkRun, Factory } from '../../types';
 import { api } from '../../api/api';
 import { Icon } from '../../components/Icon';
+import { Markdown } from '../../components/Markdown';
 import { BenchmarkStatePill } from '../../components/StatePill';
 import { Async, ConfirmButton, FormError, PageHeader, Section, TimeAgo } from '../../components/ui';
 import { useAction } from '../../hooks/useAction';
 import { useDebouncedCallback, useTitle } from '../../hooks/misc';
 import { useApi } from '../../hooks/useApi';
-import { bestOverall, describeConfiguration, isBenchmarkActive, normalizeRunDetail, plannedTrials } from '../../lib/benchmarks';
+import {
+  avgCostPerTrial,
+  avgWallTimeS,
+  bestConfigurationUid,
+  configurationMetrics,
+  configurationName,
+  describeConfiguration,
+  isBenchmarkActive,
+  normalizeRunData,
+  plannedTrials,
+  scorerMetrics,
+  type BenchmarkRunData,
+} from '../../lib/benchmarks';
 import { formatCost, formatCount, formatDuration, formatPercent, plural } from '../../lib/format';
 import { useLiveEvent } from '../../live/hooks';
-import { ComparisonChart } from './ComparisonChart';
+import { ComparisonChart, type ComparisonRow } from './ComparisonChart';
+import { ScatterChart } from './ScatterChart';
 import { benchmarksPath, suiteLink } from './RunsTable';
 import { ScorerGrid } from './ScorerGrid';
 import { TrialList } from './TrialList';
@@ -29,17 +43,19 @@ function average(n: number | null | undefined, digits = 1): string {
   return n == null || !Number.isFinite(n) ? '—' : n.toFixed(digits);
 }
 
-function ResultsTable({ detail, best }: { detail: BenchmarkRunDetail; best: string | undefined }) {
+/** `best` is the UID of the configuration to mark. */
+function ResultsTable({ detail, best }: { detail: BenchmarkRunData; best: string | undefined }) {
   const { run, trials, results } = detail;
+  /** UIDs of the configurations whose trials are on show. */
   const [open, setOpen] = useState<Set<string>>(new Set());
-  const scorers = run.scorers.map((s) => s.name);
-  const columns = 6 + scorers.length;
+  const { scorers, configurations } = run.details;
+  const columns = 7 + scorers.length;
 
-  const toggle = (name: string) =>
+  const toggle = (uid: string) =>
     setOpen((prev) => {
       const next = new Set(prev);
-      if (next.has(name)) next.delete(name);
-      else next.add(name);
+      if (next.has(uid)) next.delete(uid);
+      else next.add(uid);
       return next;
     });
 
@@ -53,8 +69,8 @@ function ResultsTable({ detail, best }: { detail: BenchmarkRunDetail; best: stri
               Overall
             </th>
             {scorers.map((s) => (
-              <th key={s} scope="col" className="num">
-                {s}
+              <th key={s.scorer_uid} scope="col" className="num">
+                {s.name}
               </th>
             ))}
             <th scope="col" className="num">
@@ -69,52 +85,73 @@ function ResultsTable({ detail, best }: { detail: BenchmarkRunDetail; best: stri
             <th scope="col" className="num">
               Trials
             </th>
+            <th scope="col" className="num" title="A trial that fails is run again from the start, in a workspace of its own, before it counts as failed">
+              Retries
+            </th>
           </tr>
         </thead>
         <tbody>
-          {run.configurations.map((config) => {
-            const r: BenchmarkConfigurationResult | undefined = results.configurations.find((x) => x.configuration === config.name);
-            const isOpen = open.has(config.name);
-            const isBest = best === config.name;
-            const overrides = describeConfiguration(config, run.agent);
+          {configurations.map((config) => {
+            const r = configurationMetrics(results, config.uid);
+            const isOpen = open.has(config.uid);
+            const isBest = best === config.uid;
+            const overrides = describeConfiguration(config, run.agent_name ?? 'suite agent');
             const e = r?.execution;
+            const wallTime = avgWallTimeS(r);
             return (
-              <Fragment key={config.name}>
+              <Fragment key={config.uid}>
                 <tr className={isBest ? 'results-table__best' : undefined}>
                   <th scope="row">
-                    <button type="button" className="results-table__toggle" aria-expanded={isOpen} onClick={() => toggle(config.name)}>
+                    <button type="button" className="results-table__toggle" aria-expanded={isOpen} onClick={() => toggle(config.uid)}>
                       <Icon name={isOpen ? 'chevronDown' : 'chevronRight'} size={12} />
-                      <span className="results-table__name">{config.name}</span>
+                      <span className="results-table__name">{config.display_name}</span>
                       {isBest && <span className="best-tag">Best overall</span>}
                     </button>
                     <div className="results-table__overrides">{overrides.length === 0 ? 'Agents as currently defined' : overrides.join(' · ')}</div>
                   </th>
-                  <td className="num results-table__overall">{formatPercent(r?.overallMean)}</td>
+                  <td className="num results-table__overall">{formatPercent(r?.overall_mean)}</td>
                   {scorers.map((s) => {
-                    const sr = r?.scorers[s];
+                    const sr = scorerMetrics(results, config.uid, s.scorer_uid);
                     return (
-                      <td key={s} className="num" title={sr ? `${sr.scored} scored` : undefined}>
+                      <td key={s.scorer_uid} className="num" title={sr ? `${sr.scored} scored` : undefined}>
                         <div>{formatPercent(sr?.mean)}</div>
-                        <div className="muted">{sr ? `${sr.pass} pass · ${sr.fail} fail` : '—'}</div>
+                        <div className="muted">{sr ? `${sr.outcomes.pass} pass · ${sr.outcomes.fail} fail` : '—'}</div>
                       </td>
                     );
                   })}
-                  <td className="num" title={r ? `Total ${formatCost(r.costUsd)}` : undefined}>
-                    {formatCost(r?.avgCostUsdPerTrial)}
+                  <td className="num" title={r ? `Total ${formatCost(r.metrics.cost_usd)}` : undefined}>
+                    {formatCost(avgCostPerTrial(r))}
                   </td>
-                  <td className="num">{r?.avgWallTimeS == null ? '—' : formatDuration(r.avgWallTimeS * 1000)}</td>
-                  <td className="num">{average(r?.avgAgentRuns)}</td>
+                  <td className="num">{wallTime === null ? '—' : formatDuration(wallTime * 1000)}</td>
+                  <td className="num">{average(r?.metrics.avg_agent_runs)}</td>
                   <td
                     className="num"
-                    title={e ? `${e.succeeded} succeeded, ${e.blocked} blocked, ${e.failed} failed, ${e.cancelled} cancelled, ${e.running} running, ${e.pending} pending` : undefined}
+                    title={
+                      // The API counts trials that stopped at a human gate as succeeded; name them apart here.
+                      e
+                        ? `${e.succeeded - e.x_wf_blocked} succeeded, ${e.x_wf_blocked} blocked, ${e.failed} failed, ${e.cancelled} cancelled, ${e.running} running, ${e.pending} pending`
+                        : undefined
+                    }
                   >
-                    {e ? `${formatCount(e.completed)} / ${formatCount(e.plannedTotal)}` : '—'}
+                    {e ? `${formatCount(e.completed)} / ${formatCount(e.planned_total)}` : '—'}
+                  </td>
+                  <td className="num" title={r ? `${plural(r.retried_trial_count ?? 0, 'trial')} ran more than once; ${plural(r.retry_count ?? 0, 'extra attempt')} in all` : undefined}>
+                    {!r ? (
+                      '—'
+                    ) : (r.retry_count ?? 0) === 0 ? (
+                      <span className="muted">0</span>
+                    ) : (
+                      <>
+                        <div>{formatCount(r.retry_count)}</div>
+                        <div className="muted">in {plural(r.retried_trial_count ?? 0, 'trial')}</div>
+                      </>
+                    )}
                   </td>
                 </tr>
                 {isOpen && (
                   <tr className="results-table__detail">
                     <td colSpan={columns}>
-                      <TrialList run={run} trials={trials} configuration={config.name} />
+                      <TrialList run={run} trials={trials} configurationUid={config.uid} />
                     </td>
                   </tr>
                 )}
@@ -127,17 +164,26 @@ function ResultsTable({ detail, best }: { detail: BenchmarkRunDetail; best: stri
   );
 }
 
-function Detail({ detail, factory, onCancelled }: { detail: BenchmarkRunDetail; factory: FactoryView; onCancelled: (run: BenchmarkRunDetail['run']) => void }) {
+function Detail({ detail, factory, onCancelled }: { detail: BenchmarkRunData; factory: Factory; onCancelled: (run: BenchmarkRun) => void }) {
   const { run, results } = detail;
+  const { configurations, scorers, x_wf_tasks: tasks } = run.details;
   const active = isBenchmarkActive(run);
   const planned = plannedTrials(run);
-  const title = run.displayName || `${run.suiteName || run.suite} run`;
+  const suiteName = run.suite_name || run.suite_uid;
+  const title = run.display_name || `${suiteName} run`;
   useTitle(`${title} · Benchmarks`);
 
-  const cancel = useAction(() => api.cancelBenchmarkRun(factory.uid, run.suite, run.id));
-  const overallPick = results.recommendations.find((r) => r.kind === 'overall')?.configuration ?? bestOverall(results.configurations)?.configuration;
-  const hasResults = results.configurations.some((c) => c.execution.completed > 0);
+  const cancel = useAction(() => api.cancelBenchmarkRun(factory.uid, run.suite_uid, run.uid));
+  const overallPick = bestConfigurationUid(results);
+  const hasResults = results.configuration_metrics.some((c) => c.execution.completed > 0);
   const progress = planned > 0 ? Math.min(1, run.execution.completed / planned) : 0;
+  const waiting = run.scoring.awaiting_trial + run.scoring.pending + run.scoring.judging;
+  // The written summary: asked for with the run (`summary_results`); the results resource carries the same field.
+  const narrative = run.summary_results?.narrative ?? results.narrative;
+  const comparison = configurations.flatMap((c): ComparisonRow[] => {
+    const metrics = configurationMetrics(results, c.uid);
+    return metrics ? [{ uid: c.uid, name: c.display_name, metrics }] : [];
+  });
 
   return (
     <>
@@ -148,7 +194,7 @@ function Detail({ detail, factory, onCancelled }: { detail: BenchmarkRunDetail; 
             <span aria-hidden="true"> / </span>
             <Link to={benchmarksPath(factory.uid)}>Benchmarks</Link>
             <span aria-hidden="true"> / </span>
-            <Link to={suiteLink(factory.uid, run.suite)}>{run.suiteName || run.suite}</Link>
+            <Link to={suiteLink(factory.uid, run.suite_uid)}>{suiteName}</Link>
           </>
         }
         title={title}
@@ -158,18 +204,20 @@ function Detail({ detail, factory, onCancelled }: { detail: BenchmarkRunDetail; 
             <span>
               {formatCount(run.execution.completed)} of {plural(planned, 'trial')} finished
             </span>
-            <span title={`${run.scoring.pending} waiting, ${run.scoring.finishedUnscored} finished without a score, ${run.scoring.notScoreable} not scoreable`}>
-              {formatCount(run.scoring.scored)} of {plural(run.scoring.total, 'score')} in
+            <span title={`${waiting} waiting, ${run.scoring.finished_unscored} finished without a score, ${run.scoring.not_scoreable} not scoreable`}>
+              {formatCount(run.scoring.scored)} of {plural(run.scoring.total ?? 0, 'score')} in
             </span>
-            <span className="num" title={`Execution ${formatCost(results.spend.executionUsd)} + judging ${formatCost(results.spend.judgingUsd)}`}>
-              {formatCost(results.spend.combinedUsd)} total
+            <span className="num" title={`Execution ${formatCost(results.spend.execution.cost_usd)} + judging ${formatCost(results.spend.judging.cost_usd)}`}>
+              {formatCost(results.spend.combined.cost_usd)} total
             </span>
-            {results.elapsedS != null && <span>{formatDuration(results.elapsedS * 1000)} elapsed</span>}
+            {results.elapsed_s != null && <span>{formatDuration(results.elapsed_s * 1000)} elapsed</span>}
+            {run.agent_name && (
+              <span>
+                evaluates <code>{run.agent_name}</code>
+              </span>
+            )}
             <span>
-              evaluates <code>{run.agent}</code>
-            </span>
-            <span>
-              launched <TimeAgo ts={run.createdAt} />
+              launched <TimeAgo ts={run.created_at} />
             </span>
           </>
         }
@@ -196,12 +244,12 @@ function Detail({ detail, factory, onCancelled }: { detail: BenchmarkRunDetail; 
         </div>
       )}
 
-      {(run.state === 'FAILED' || run.state === 'CANCELLED') && (
-        <div className={run.state === 'FAILED' ? 'banner banner--error' : 'banner banner--warn'} role="status">
+      {(run.state === 'failed' || run.state === 'cancelled') && (
+        <div className={run.state === 'failed' ? 'banner banner--error' : 'banner banner--warn'} role="status">
           <Icon name="warning" size={14} />
           <span>
-            This run {run.state === 'FAILED' ? 'failed' : 'was cancelled'} before every trial finished, so the results below cover only what did.
-            {results.incompleteReason ? ` ${results.incompleteReason}` : ''}
+            This run {run.state === 'failed' ? 'failed' : 'was cancelled'} before every trial finished, so the results below cover only what did.
+            {results.incomplete_reason ? ` ${results.incomplete_reason}` : ''}
           </span>
         </div>
       )}
@@ -212,26 +260,45 @@ function Detail({ detail, factory, onCancelled }: { detail: BenchmarkRunDetail; 
         </div>
       )}
 
-      {results.recommendations.length > 0 && (
+      {results.x_wf_recommendations.length > 0 && (
         <ul className="recs" aria-label="Recommendations">
-          {results.recommendations.map((rec) => (
-            <li key={`${rec.kind}:${rec.configuration}`} className={rec.kind === 'overall' ? 'rec rec--overall' : 'rec'}>
+          {results.x_wf_recommendations.map((rec) => (
+            <li key={`${rec.kind}:${rec.configuration_uid}`} className={rec.kind === 'overall' ? 'rec rec--overall' : 'rec'}>
               <div className="rec__kind">{RECOMMENDATION_LABEL[rec.kind] ?? rec.kind}</div>
-              <div className="rec__config">{rec.configuration}</div>
+              <div className="rec__config">{configurationName(run, rec.configuration_uid)}</div>
               <p className="rec__reason">{rec.reason}</p>
             </li>
           ))}
         </ul>
       )}
 
-      <Section title="Results by configuration" count={run.configurations.length} flush>
+      {narrative?.availability === 'available' && narrative.text?.trim() ? (
+        <Section title="Summary">
+          <Markdown text={narrative.text} className="bench-summary" />
+          <p className="chart-note">Written by the judge model from this run’s results once it finished.</p>
+        </Section>
+      ) : narrative?.availability === 'pending' ? (
+        <Section title="Summary">
+          <p className="muted bench-summary__pending" role="status">
+            <Icon name="clock" size={14} /> The summary is being written. It appears here when it is ready.
+          </p>
+        </Section>
+      ) : null}
+
+      <Section title="Results by configuration" count={configurations.length} flush>
         <ResultsTable detail={detail} best={overallPick} />
       </Section>
       <p className="table-note table-note--tight">Open a configuration to see its trials, each scorer's verdict and reasoning, and what the trial changed.</p>
 
-      {hasResults && run.configurations.length > 0 && (
+      {hasResults && comparison.length > 0 && (
         <Section title="Comparison">
-          <ComparisonChart results={run.configurations.map((c) => results.configurations.find((r) => r.configuration === c.name)).filter((r): r is BenchmarkConfigurationResult => !!r)} />
+          <ComparisonChart results={comparison} />
+        </Section>
+      )}
+
+      {hasResults && comparison.length > 0 && (
+        <Section title="Trade-offs">
+          <ScatterChart rows={comparison} scorers={scorers} scorerMean={(configurationUid, scorerUid) => scorerMetrics(results, configurationUid, scorerUid)?.mean} best={overallPick} />
         </Section>
       )}
 
@@ -243,26 +310,26 @@ function Detail({ detail, factory, onCancelled }: { detail: BenchmarkRunDetail; 
         <dl className="facts">
           <div className="facts__row">
             <dt>Repetitions</dt>
-            <dd>{run.repetitionCount}</dd>
+            <dd>{run.details.repetition_count}</dd>
           </div>
           <div className="facts__row">
             <dt>Scorers</dt>
             <dd>
-              {run.scorers.map((s) => s.name).join(', ') || '—'}
-              <span className="muted"> ({run.scorerSelection.mode === 'selected' ? 'selected at launch' : 'all applicable'})</span>
+              {scorers.map((s) => s.name).join(', ') || '—'}
+              <span className="muted"> ({run.details.scorer_selection.mode === 'selected' ? 'selected at launch' : 'all applicable'})</span>
             </dd>
           </div>
           <div className="facts__row">
             <dt>Tasks</dt>
             <dd>
               <ul className="plain-list">
-                {run.tasks.map((t) => (
-                  <li key={t.slug}>
+                {tasks.map((t) => (
+                  <li key={t.uid}>
                     <details>
-                      <summary>{t.title || t.slug}</summary>
+                      <summary>{t.title || 'Untitled task'}</summary>
                       <div className="launch-task">
                         <div className="eyebrow">Success criteria</div>
-                        <p className="launch-task__text">{t.successCriteria}</p>
+                        <p className="launch-task__text">{t.success_criteria}</p>
                         <div className="eyebrow">Prompt</div>
                         <pre className="prose-block">{t.prompt}</pre>
                       </div>
@@ -279,20 +346,33 @@ function Detail({ detail, factory, onCancelled }: { detail: BenchmarkRunDetail; 
   );
 }
 
-export function BenchmarkRunView({ factory, suite, runId }: { factory: FactoryView; suite: string; runId: string }) {
+export function BenchmarkRunView({ factory, suite, runId }: { factory: Factory; /** UID of the run's suite. */ suite: string; runId: string }) {
   // Poll while the run is moving; the live event usually gets there first.
   const [pollMs, setPollMs] = useState<number | undefined>(ACTIVE_POLL_MS);
-  const query = useApi(`benchmark-run:${factory.uid}:${suite}:${runId}`, async (signal) => normalizeRunDetail(await api.benchmarkRun(factory.uid, suite, runId, signal)), {
-    pollMs,
-  });
-  const active = query.data ? isBenchmarkActive(query.data.run) : true;
+  // The run, its trials and its results are separate resources; read together they are one view.
+  const query = useApi(
+    `benchmark-run:${factory.uid}:${suite}:${runId}`,
+    async (signal) => {
+      const [run, trials, results] = await Promise.all([
+        api.benchmarkRun(factory.uid, suite, runId, signal),
+        api.benchmarkTrials(factory.uid, suite, runId, signal),
+        api.benchmarkResults(factory.uid, suite, runId, signal),
+      ]);
+      return normalizeRunData({ run, trials, results });
+    },
+    { pollMs },
+  );
+  // A finished run still has its written summary coming: keep reading until it is there.
+  const summaryPending = (query.data?.run.summary_results?.narrative ?? query.data?.results.narrative)?.availability === 'pending';
+  const active = query.data ? isBenchmarkActive(query.data.run) || summaryPending : true;
   useEffect(() => {
     setPollMs(active ? ACTIVE_POLL_MS : undefined);
   }, [active]);
 
+  // The event only names the run; what changed has to be read again.
   const refetchSoon = useDebouncedCallback(query.refetch, 400);
   useLiveEvent((event) => {
-    if (event.type === 'benchmark' && event.benchmarkRunId === runId) refetchSoon();
+    if (event.type === 'benchmark' && event.benchmark_run_uid === runId) refetchSoon();
   });
 
   return (
@@ -302,7 +382,8 @@ export function BenchmarkRunView({ factory, suite, runId }: { factory: FactoryVi
           detail={detail}
           factory={factory}
           onCancelled={(run) => {
-            query.setData((d) => normalizeRunDetail({ ...d, run }));
+            // The answer carries the run's new state and counts, not its launch settings: keep those.
+            query.setData((d) => normalizeRunData({ ...d, run: { ...d.run, ...run } }));
             query.refetch();
           }}
         />

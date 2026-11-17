@@ -21,8 +21,10 @@ export interface FactoryEvent {
 type Scalar = string | number | boolean | null;
 interface Matcher { in?: Scalar[]; not_in?: Scalar[] }
 
-const ALIASES: Record<string, string> = { baseBranches: 'base_branches', prNumbers: 'pr_numbers' };
-const CASE_INSENSITIVE = new Set(['labels', 'states', 'contexts']);
+// Authoring aliases. Slack's take names where the native key takes IDs; the Slack integration
+// puts both on the event, so either form matches.
+const ALIASES: Record<string, string> = { baseBranches: 'base_branches', prNumbers: 'pr_numbers', channels: 'channel_ids', users: 'user_ids', itemUsers: 'item_user_ids', teams: 'team_ids', projects: 'project_ids', states: 'state_ids', issues: 'issue_ids' };
+const CASE_INSENSITIVE = new Set(['labels', 'states', 'contexts', 'team_ids', 'project_ids', 'state_ids']);
 
 function toMatcher(raw: unknown): Matcher | null {
   if (raw == null) return null;
@@ -66,8 +68,10 @@ export function matchTrigger(trigger: TriggerDoc, event: FactoryEvent): boolean 
   const attrs = event.attrs;
 
   if (event.provider === 'github') {
+    // `all` (the default) ignores every bot; `self` only the factory's own, which admits third-party bots.
     const skip = (filter.skip_bots as string | undefined) ?? 'all';
-    if (skip !== 'none' && attrs.is_bot === true) return false;
+    if (skip === 'all' && attrs.is_bot === true) return false;
+    if (skip === 'self' && attrs.is_self === true) return false;
   }
 
   for (const [rawKey, rawValue] of Object.entries(filter)) {
@@ -149,14 +153,20 @@ export function matchPayload(pattern: unknown, body: unknown, depth = 0): boolea
 
 type Json = Record<string, any>;
 
-/** Converts a GitHub webhook delivery into the factory events it represents. */
-export function normalizeGithub(eventName: string, p: Json): FactoryEvent[] {
+/**
+ * Converts a GitHub webhook delivery into the factory events it represents. `self` names the
+ * factory's own bot account and the handles people mention it by.
+ */
+export function normalizeGithub(eventName: string, p: Json, self: { botLogin?: string; handles?: string[] } = {}): FactoryEvent[] {
   const repo: string | undefined = p.repository?.full_name;
   const sender = p.sender ?? {};
-  const base = { repos: repo, is_bot: sender.type === 'Bot' || /\[bot\]$/.test(sender.login ?? '') };
+  const base = { repos: repo, is_bot: sender.type === 'Bot' || /\[bot\]$/.test(sender.login ?? ''), is_self: !!self.botLogin && sender.login === self.botLogin };
   const labelsOf = (o: Json | undefined) => (o?.labels ?? []).map((l: Json) => l.name);
   const loginsOf = (list: Json[] | undefined) => (list ?? []).map((u) => u.login);
-  const mentions = (text: string | undefined) => [...(text ?? '').matchAll(/@([A-Za-z0-9-]+(?:\/[A-Za-z0-9-]+)?)/g)].map((m) => m[1]);
+  // Mentions inside code are not mentions.
+  const prose = (text: string | undefined) => (text ?? '').replace(/```[\s\S]*?```/g, ' ').replace(/`[^`\n]*`/g, ' ');
+  const mentions = (text: string | undefined) => [...prose(text).matchAll(/(?<![\w`])@([A-Za-z0-9-]+(?:\/[A-Za-z0-9-]+)?)/g)].map((m) => m[1]);
+  const toFactory = (list: string[]) => list.some((m) => (self.handles ?? []).includes(m.toLowerCase()));
   const out: FactoryEvent[] = [];
   const push = (event: string, attrs: Record<string, unknown>, summary: string, num?: number, url?: string) =>
     out.push({
@@ -168,13 +178,19 @@ export function normalizeGithub(eventName: string, p: Json): FactoryEvent[] {
     const i = p.issue;
     const attrs = { labels: labelsOf(i), assignees: loginsOf(i.assignees), authors: i.user?.login, text: `${i.title}\n${i.body ?? ''}` };
     const what = `issue #${i.number} "${i.title}" in ${repo}`;
-    if (p.action === 'opened') push('issue_created', attrs, `Opened ${what}`, i.number, i.html_url);
+    if (p.action === 'opened') {
+      push('issue_created', attrs, `Opened ${what}`, i.number, i.html_url);
+      // Only new content mentions: the opening body here, a new comment below. Edits never do.
+      const named = mentions(i.body);
+      if (named.length) push('issue_mentioned', { ...attrs, mentioned: named, mentions_factory: toFactory(named) }, `${i.user?.login} mentioned ${named.map((m) => `@${m}`).join(', ')} in ${what}`, i.number, i.html_url);
+    }
     if (p.action === 'labeled') push('issue_labeled', { ...attrs, labels_added: [p.label?.name] }, `Labeled ${what} with "${p.label?.name}"`, i.number, i.html_url);
     if (p.action === 'assigned') push('issue_assigned', { ...attrs, assignees: [p.assignee?.login] }, `Assigned ${what} to ${p.assignee?.login}`, i.number, i.html_url);
   } else if (eventName === 'issue_comment' && p.action === 'created' && p.issue) {
     const i = p.issue;
     const kind = i.pull_request ? 'pull_request' : 'issue';
-    const attrs = { labels: labelsOf(i), authors: p.comment?.user?.login, text: p.comment?.body ?? '', mentioned: mentions(p.comment?.body) };
+    const named = mentions(p.comment?.body);
+    const attrs = { labels: labelsOf(i), authors: p.comment?.user?.login, assignees: loginsOf(i.assignees), text: p.comment?.body ?? '', mentioned: named, mentions_factory: toFactory(named) };
     const summary = `${p.comment?.user?.login} commented on ${kind === 'issue' ? 'issue' : 'pull request'} #${i.number} in ${repo}: ${String(p.comment?.body ?? '').slice(0, 500)}`;
     push(`${kind}_commented`, attrs, summary, i.number, p.comment?.html_url);
     if (attrs.mentioned.length) push(`${kind}_mentioned`, attrs, summary, i.number, p.comment?.html_url);
@@ -192,6 +208,10 @@ export function normalizeGithub(eventName: string, p: Json): FactoryEvent[] {
       enqueued: 'pull_request_enqueued', dequeued: 'pull_request_dequeued',
     };
     if (map[p.action]) push(map[p.action], attrs, `${p.action.replace(/_/g, ' ')}: ${what}`, pr.number, pr.html_url);
+    if (p.action === 'opened') {
+      const named = mentions(pr.body);
+      if (named.length) push('pull_request_mentioned', { ...attrs, mentioned: named, mentions_factory: toFactory(named) }, `${pr.user?.login} mentioned ${named.map((m) => `@${m}`).join(', ')} in ${what}`, pr.number, pr.html_url);
+    }
     if (p.action === 'labeled') push('pull_request_labeled', { ...attrs, labels_added: [p.label?.name] }, `Labeled ${what} with "${p.label?.name}"`, pr.number, pr.html_url);
     if (p.action === 'closed') {
       push('pull_request_closed', attrs, `${pr.merged ? 'Merged' : 'Closed without merging'}: ${what}`, pr.number, pr.html_url);
@@ -199,9 +219,17 @@ export function normalizeGithub(eventName: string, p: Json): FactoryEvent[] {
     }
   } else if (eventName === 'pull_request_review' && p.action === 'submitted' && p.pull_request) {
     const pr = p.pull_request;
-    push('pull_request_review_submitted', {
-      labels: labelsOf(pr), review_states: p.review?.state, authors: p.review?.user?.login, text: p.review?.body ?? '', mentioned: mentions(p.review?.body),
-    }, `${p.review?.user?.login} submitted a review (${p.review?.state}) on pull request #${pr.number} in ${repo}`, pr.number, p.review?.html_url);
+    const named = mentions(p.review?.body);
+    const attrs = { labels: labelsOf(pr), base_branches: pr.base?.ref, pr_numbers: pr.number, review_states: p.review?.state, authors: p.review?.user?.login, text: p.review?.body ?? '', mentioned: named, mentions_factory: toFactory(named) };
+    const summary = `${p.review?.user?.login} submitted a review (${p.review?.state}) on pull request #${pr.number} in ${repo}${p.review?.body ? `: ${String(p.review.body).slice(0, 500)}` : ''}`;
+    push('pull_request_review_submitted', attrs, summary, pr.number, p.review?.html_url);
+    if (named.length) push('pull_request_mentioned', attrs, summary, pr.number, p.review?.html_url);
+  } else if (eventName === 'pull_request_review_comment' && p.action === 'created' && p.pull_request) {
+    const pr = p.pull_request;
+    const named = mentions(p.comment?.body);
+    if (named.length)
+      push('pull_request_mentioned', { labels: labelsOf(pr), base_branches: pr.base?.ref, pr_numbers: pr.number, authors: p.comment?.user?.login, text: p.comment?.body ?? '', mentioned: named, mentions_factory: toFactory(named) },
+        `${p.comment?.user?.login} commented on ${p.comment?.path} in pull request #${pr.number} in ${repo}: ${String(p.comment?.body ?? '').slice(0, 500)}`, pr.number, p.comment?.html_url);
   } else if (eventName === 'push') {
     const branch = String(p.ref ?? '').replace(/^refs\/heads\//, '');
     const paths = [...new Set((p.commits ?? []).flatMap((c: Json) => [...(c.added ?? []), ...(c.modified ?? []), ...(c.removed ?? [])]))];

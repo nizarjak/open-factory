@@ -850,7 +850,7 @@
   overflow-wrap: anywhere;
 }
 
-/* A work item's request can be a long generated brief (self-improvement); keep the side panel scannable. */
+/* A task's request can be a long generated brief (self-improvement); keep the side panel scannable. */
 .md--prompt {
   max-height: 340px;
   overflow: auto;

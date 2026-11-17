@@ -8,6 +8,9 @@ import './styles/layout.css';
 import './styles/components.css';
 import './styles/pages.css';
 import './styles/measure.css';
+import './styles/team.css';
+import './styles/insights.css';
+import './styles/govern.css';
 
 // One live-events stream for the whole app.
 live.start();

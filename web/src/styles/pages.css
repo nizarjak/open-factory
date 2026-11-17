@@ -1,4 +1,4 @@
-/* Page-specific layout: inbox, work item, board, agents, definition cards, editor. */
+/* Page-specific layout: inbox, task, board, agents, definition cards, editor. */
 
 /* ---------------------------------------------------------------- home / inbox */
 
@@ -230,7 +230,7 @@
   line-height: 1.5;
 }
 
-/* ---------------------------------------------------------------- work item */
+/* ---------------------------------------------------------------- task */
 
 .work-grid {
   display: grid;
@@ -346,6 +346,18 @@
   flex: 1;
   flex-direction: column;
   min-height: 0;
+}
+
+.board-page__body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+/* Filtered to one stage: a single column should not stretch across the page. */
+.board--single .board__col {
+  max-width: 640px;
 }
 
 .board {
@@ -1034,7 +1046,8 @@
   outline-offset: -2px;
 }
 
-.editor__textarea:read-only {
+/* A file marked for deletion. (A definition managed in GitHub is read-only too, but reads normally.) */
+.editor__textarea--deleted {
   color: var(--text-3);
   text-decoration: line-through;
 }
@@ -1069,6 +1082,43 @@
   font-weight: 600;
 }
 
+.definition-page > .tabs,
+.definition-page > .banner {
+  flex: none;
+}
+
+/* Optional commit message, shown next to Save while there are unsaved edits. */
+.definition__message {
+  width: 260px;
+  max-width: 100%;
+}
+
+/* History: commits on the left, the selected commit's diff on the right. */
+.history {
+  flex: 1 1 0;
+  min-height: 0;
+  padding-bottom: 20px;
+  overflow: auto;
+}
+
+.history__subject {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.history .master__top {
+  min-width: 0;
+}
+
+.history__body {
+  white-space: pre-wrap;
+}
+
+.managed-notice > .icon {
+  flex: none;
+}
+
 @media (max-width: 760px) {
   .definition {
     grid-template-columns: minmax(0, 1fr);
@@ -1079,4 +1129,14 @@
     border-right: 0;
     border-bottom: 1px solid var(--border);
   }
+}
+
+/* ---------------------------------------------------------------- settings: integrations */
+
+.integration__action {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin: 12px 0 0;
 }

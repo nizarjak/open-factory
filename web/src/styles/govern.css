@@ -1,0 +1,322 @@
+/* Memory, team policy, the audit trail, dashboard insights, model routers. */
+
+/* ---------------------------------------------------------------- memory */
+
+.memory-instructions {
+  max-width: 460px;
+  color: var(--text-2);
+  white-space: pre-wrap;
+}
+
+.memory-attach {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px 28px;
+  padding: 14px;
+  border-top: 1px solid var(--border);
+}
+
+@media (max-width: 1000px) {
+  .memory-attach {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.memory-search .search__input {
+  width: 220px;
+}
+
+.memory-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.memory {
+  display: grid;
+  gap: 6px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.memory:last-child {
+  border-bottom: 0;
+}
+
+.memory__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.memory__title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.memory__spacer {
+  flex: 1;
+}
+
+.memory__text {
+  max-width: 90ch;
+  margin: 0;
+  color: var(--text);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.memory__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  font-size: 12px;
+}
+
+/* ---------------------------------------------------------------- team policy */
+
+.policy-list {
+  resize: vertical;
+  white-space: pre;
+}
+
+.policy-fieldset:disabled {
+  opacity: 0.75;
+}
+
+.policy-hint {
+  max-width: 90ch;
+  margin: 10px 0 0;
+}
+
+.policy-notes {
+  display: grid;
+  gap: 4px;
+  max-width: 100ch;
+  margin-top: 12px;
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.policy-notes > li::before {
+  content: '· ';
+  color: var(--text-3);
+}
+
+.policy-retention {
+  max-width: 560px;
+}
+
+.policy-retention .input {
+  width: 110px;
+}
+
+.policy-save {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 24px;
+}
+
+/* ---------------------------------------------------------------- audit */
+
+.audit-table__when {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.audit-table__type {
+  margin-left: 6px;
+}
+
+.audit-table__path > code {
+  overflow-wrap: anywhere;
+}
+
+.audit-method {
+  font-weight: 600;
+}
+
+.audit-method--delete {
+  color: var(--st-fail);
+}
+
+.table tr.audit-row--refused > td,
+.table tr.audit-row--refused:hover > td {
+  background: color-mix(in srgb, var(--st-fail-bg) 55%, transparent);
+}
+
+.audit-legend {
+  color: var(--text-3);
+}
+
+.audit-legend__mark {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 2px;
+  border-left: 3px solid var(--st-fail);
+  background: var(--st-fail-bg);
+  vertical-align: -1px;
+}
+
+/* ---------------------------------------------------------------- insights (factory dashboard) */
+
+.insights {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.insight {
+  display: grid;
+  gap: 6px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border);
+  box-shadow: inset 3px 0 0 var(--border-strong);
+}
+
+.insight:last-child {
+  border-bottom: 0;
+}
+
+.insight--high {
+  box-shadow: inset 3px 0 0 var(--st-fail);
+}
+
+.insight--medium {
+  box-shadow: inset 3px 0 0 var(--st-waiting);
+}
+
+.insight__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.insight__title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.insight__detail {
+  max-width: 100ch;
+  margin: 0;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+.insight__runs,
+.insight__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  font-size: 12px;
+}
+
+.insight__started {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  margin: 0;
+  color: var(--st-ok);
+}
+
+.insights__note {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-3);
+  font-size: 11px;
+  cursor: help;
+}
+
+/* ---------------------------------------------------------------- benchmark run: summary and attempts */
+
+.bench-summary {
+  max-width: 100ch;
+}
+
+.bench-summary__pending {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+}
+
+.trial__attempts {
+  display: grid;
+  gap: 4px;
+}
+
+.trial__attempt-list {
+  display: grid;
+  gap: 4px;
+}
+
+.trial__attempt-list > li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+/* ---------------------------------------------------------------- model routers (Agents page) */
+
+.routers__empty {
+  max-width: 100ch;
+  margin: 0;
+}
+
+.routers__routes {
+  display: grid;
+  gap: 4px;
+}
+
+.routers__note {
+  padding: 0 14px 10px;
+}
+
+#routers {
+  margin-top: 16px;
+}
+
+/* ---------------------------------------------------------------- self-improvement: a proposal reached from "Review" */
+
+.ps:focus {
+  outline: none;
+}
+
+.ps.ps--target {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.memory-note {
+  margin: 0;
+  padding: 8px 14px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+}
+
+.routers__nowrap {
+  white-space: nowrap;
+}
+
+/* ---------------------------------------------------------------- scorers: trends and judging cost */
+
+.scorer-rate {
+  flex-wrap: wrap;
+}
+
+.scorer-rate > .num {
+  white-space: nowrap;
+}
+
+.score__judge {
+  color: var(--text-3);
+}

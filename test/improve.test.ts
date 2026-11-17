@@ -14,14 +14,14 @@ test('unified diff of a changed, a new and a deleted file', () => {
 });
 
 const trial = (configuration: string, task: string, rep: number, correct: boolean | null, cost: number, state: BenchmarkTrial['state'] = 'SUCCEEDED'): BenchmarkTrial => ({
-  id: `${configuration}-${task}-${rep}`, benchmarkRunId: 'b', factoryUid: 'f', configuration, task, taskTitle: task, repetitionIndex: rep, runId: 'r', workItemId: 'w', state,
+  id: `${configuration}-${task}-${rep}`, benchmarkRunId: 'b', factoryUid: 'f', configuration, task, taskTitle: task, repetitionIndex: rep, runId: 'r', taskId: 'w', state, attempts: [],
   agentRuns: 1, wallTimeS: 10, inputTokens: 100, outputTokens: 10, spend: { executionUsd: cost, judgingUsd: 0.01, combinedUsd: cost + 0.01 },
   scoring: [correct === null
     ? { scorer: 'Correctness', kind: 'benchmark_task_correctness', state: 'not_scoreable' }
     : { scorer: 'Correctness', kind: 'benchmark_task_correctness', state: 'scored', score: correct ? 1 : 0, label: correct ? 'correct' : 'incorrect', outcome: correct ? 'pass' : 'fail' }],
 });
 const run = (state: BenchmarkRun['state']): BenchmarkRun => ({
-  id: 'b', factoryUid: 'f', suite: 's', suiteName: 'S', agent: 'implement', state, configurations: [{ name: 'A', agents: [] }, { name: 'B', agents: [] }], repetitionCount: 2,
+  id: 'b', factoryUid: 'f', suite: 's', suiteName: 'S', agent: 'implement', scopeMode: 'agent', state, configurations: [{ name: 'A', agents: [] }, { name: 'B', agents: [] }], repetitionCount: 2,
   scorerSelection: { mode: 'all_applicable', scorers: [] }, scorers: [{ name: 'Correctness', kind: 'benchmark_task_correctness', labels: ['correct', 'incorrect'] }],
   tasks: [{ slug: 't1', title: 't1', prompt: '', successCriteria: '', tags: [] }, { slug: 't2', title: 't2', prompt: '', successCriteria: '', tags: [] }],
   execution: { plannedTotal: 8, pending: 0, running: 0, succeeded: 8, blocked: 0, failed: 0, cancelled: 0, completed: 8 },

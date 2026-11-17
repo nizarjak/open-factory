@@ -2,27 +2,32 @@
 import type { Definition, LoadedAgent, SkillDef } from '../definition/load.js';
 import type { ScorerSpec } from './store.js';
 import type { FactoryEvent } from './automations.js';
-import type { Run, RunEvent, WorkItem } from './types.js';
+import type { Run, RunEvent, Task } from './types.js';
 
-export const workItemBranch = (workItemId: string) => `factory/${workItemId.replace(/_/g, '-')}`;
+/** Branch every agent of a task works on. `workspaceId` is the task's UID unless it took over another task's workspace. */
+export const taskBranch = (workspaceId: string) => `factory/${workspaceId.replace(/_/g, '-')}`;
 
 export function buildSystemPrompt(opts: {
   def: Definition;
   agent: LoadedAgent;
   run: Run;
-  workItem: WorkItem;
+  task: Task;
   spawnable: LoadedAgent[];
   skills: SkillDef[];
   tools: { name: string; summary: string }[];
+  /** The run has a browser to drive (the `browser` MCP server). */
+  computerUse?: boolean;
+  /** The memory section: how to use it and what was recalled for this request. */
+  memory?: string[];
 }): string {
-  const { def, agent, run, workItem, spawnable, skills, tools } = opts;
+  const { def, agent, run, task, spawnable, skills, tools } = opts;
   const f = def.factory;
   const isRoot = !run.parentRunId;
   const lines: string[] = [agent.instructions, '', '---', '', '# Factory runtime', ''];
 
   lines.push(
     `You are the \`${agent.name}\` agent (${agent.agentType.toLowerCase()}) of the "${f.name}" factory${f.alias ? ` (handle @${f.alias})` : ''}.`,
-    `This is run \`${run.id}\` on work item \`${workItem.id}\`: "${workItem.title}".`,
+    `This is run \`${run.id}\` on task \`${task.id}\`: "${task.title}".`,
     '',
     '## Workspace',
   );
@@ -30,7 +35,7 @@ export function buildSystemPrompt(opts: {
     lines.push('Your working directory contains a checkout of each factory repository:');
     for (const r of f.repositories) lines.push(`- \`./${r.name}\` — ${r.owner}/${r.name}`);
     lines.push(
-      `Each checkout is on the work item's branch \`${workItemBranch(workItem.id)}\`, shared by every agent working on this item. ` +
+      `Each checkout is on the task's branch \`${taskBranch(task.workspaceId ?? task.id)}\`, shared by every agent working on this task. ` +
         'Commit your changes there. Never commit to, merge into, or push to the default branch, and never merge a pull request.',
     );
   } else {
@@ -44,14 +49,14 @@ export function buildSystemPrompt(opts: {
     lines.push(
       '',
       'You are the only agent that talks to the requester. The final message of each of your turns is posted to their thread, so write it for them: short, in one voice, no internal mechanics.',
-      'Human gates pause the work item until a person responds: after `ask_human`, `request_spec_approval` or `handoff`, end your turn. The response arrives as a new message.',
-      'The factory never merges. When you are told the change landed, call `complete_work_item`.',
+      'Human gates pause the task until a person responds: after `ask_human`, `request_spec_approval` or `handoff`, end your turn. The response arrives as a new message.',
+      'The factory never merges. When you are told the change landed, call `complete_task` with your own run id.',
     );
   } else {
     lines.push(
       '',
       `You were dispatched by run \`${run.parentRunId}\` and do not talk to the requester. Your final message is returned to the agent that dispatched you, so make it a complete report: what you did, the evidence, the branch or pull request, and any open questions. If you need a human decision, state the question in your report instead of guessing.`,
-      'Record every branch, pull request or spec you produce with `report_artifact`.',
+      'Record a pull request with `report_pr` as soon as it exists, and any other branch or spec you produce with `report_artifact`.',
     );
   }
 
@@ -63,6 +68,23 @@ export function buildSystemPrompt(opts: {
       'Send revisions and answers to the run that already has the context (`send_message`) rather than dispatching a new one. Give each brief everything the agent needs: the request in its exact words, links, earlier findings, decisions already made.',
     );
   }
+
+  if (opts.memory?.length) lines.push('', ...opts.memory);
+
+  lines.push(
+    '',
+    '## Evidence',
+    'Attach files that show what you did or verified (a screenshot, a screen recording, a log) to the task. They appear with the task\'s outputs, and on its pull request once one is reported:',
+    '```',
+    'curl -fsS -H "Authorization: Bearer $FACTORY_RUN_TOKEN" -F "file=@<path>" -F "title=<what it shows>" "$FACTORY_API_URL/api/v1/agent/runs/$FACTORY_RUN_ID/artifacts"',
+    '```',
+    'The response has a `url` to cite in your report. Never attach credentials or sensitive data.',
+  );
+  if (opts.computerUse)
+    lines.push(
+      'You have a browser (the `browser` MCP server). Use it to exercise the change as a user would: start the app, go through the changed flow, and capture each state the acceptance criteria name. ' +
+        'Captures are saved under `.factory/captures`; upload the ones that are evidence. If the app, the browser or a capture is unavailable, report what remains unverified. Do not infer success from missing proof.',
+    );
 
   lines.push(
     '',

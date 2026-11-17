@@ -1,11 +1,12 @@
 /**
  * Hand-rolled dashboard figures: stat tiles, ranked bar lists, a meter, and the
- * daily activity chart. The three daily measures have very different scales, so
- * they are drawn as small multiples on a shared time axis, never on one y-axis.
+ * chart of measures over time. Measures with different scales are drawn as small
+ * multiples on a shared time axis, never on one y-axis; measures that are meant
+ * to be compared (opened vs merged) share a scale by naming the same `scale`.
  */
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
-import type { FactoryMetrics } from '../types';
-import { formatCost, formatCount } from '../lib/format';
+import type { MetricsPeriod } from '../types';
+import { formatCount } from '../lib/format';
 import type { Tone } from './StatePill';
 
 // ---------------------------------------------------------------- figures
@@ -69,21 +70,29 @@ export function Meter({ ratio, label }: { ratio: number | null; label: string })
   );
 }
 
-// ---------------------------------------------------------------- daily chart
+// ---------------------------------------------------------------- measures over time
 
-type Day = FactoryMetrics['daily'][number];
-type SeriesKey = 'runs' | 'opened' | 'completed';
-
-const SERIES: { key: SeriesKey; label: string }[] = [
-  { key: 'runs', label: 'Runs' },
-  { key: 'opened', label: 'Work items opened' },
-  { key: 'completed', label: 'Work items completed' },
-];
+/** One row of the chart: a measure with a value per period (`null` where there is nothing to measure). */
+export interface ChartSeries {
+  key: string;
+  label: string;
+  values: readonly (number | null | undefined)[];
+  /** How a value reads in ticks, the tooltip and the table. Defaults to a count. */
+  format?: (value: number) => string;
+  /** Text after the row title, e.g. the total over the range. */
+  summary?: string;
+  /** Rows naming the same scale share one y-maximum, so their bars compare. */
+  scale?: string;
+  /** Fixed y-maximum (1 for a ratio). Defaults to the largest value of the row or its scale group. */
+  max?: number;
+  /** Listed in the tooltip and the table only, not drawn as a row. */
+  detailOnly?: boolean;
+}
 
 const ROW_H = 52;
 const ROW_HEAD = 32;
 const AXIS_H = 22;
-const PAD_R = 30;
+const PAD_R = 44;
 const MAX_BAR = 24;
 
 function parseDay(date: string): Date | undefined {
@@ -91,12 +100,19 @@ function parseDay(date: string): Date | undefined {
   return Number.isNaN(d.getTime()) ? undefined : d;
 }
 
-function shortDay(date: string): string {
-  return parseDay(date)?.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) ?? date;
+/** Axis label of a period, which the API names by its first day (`2026-11-01`). */
+function shortPeriod(date: string, period: MetricsPeriod): string {
+  const d = parseDay(date);
+  if (!d) return date;
+  return period === 'month' ? d.toLocaleDateString(undefined, { month: 'short', year: '2-digit' }) : d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 }
 
-function longDay(date: string): string {
-  return parseDay(date)?.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' }) ?? date;
+export function longPeriod(date: string, period: MetricsPeriod): string {
+  const d = parseDay(date);
+  if (!d) return date;
+  if (period === 'month') return d.toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
+  const day = d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+  return period === 'week' ? `Week of ${day}` : day;
 }
 
 /** Column with a rounded data end and a square foot on the baseline. */
@@ -124,17 +140,38 @@ export function useWidth<T extends HTMLElement>(): [RefObject<T | null>, number]
   return [ref, width];
 }
 
-export function DailyChart({ days }: { days: Day[] }) {
+const num = (v: number | null | undefined): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+const has = (v: number | null | undefined): v is number => typeof v === 'number' && Number.isFinite(v);
+
+/** True when no drawn series has a value above zero in any period. */
+export function isEmptyChart(series: readonly ChartSeries[]): boolean {
+  return !series.some((s) => !s.detailOnly && s.values.some((v) => num(v) > 0));
+}
+
+/**
+ * Measures per period as small multiples on a shared time axis. Hover or use the
+ * arrow keys to read one period; `PeriodTable` is its table twin.
+ */
+export function PeriodChart({ periods, period, series, label }: { periods: readonly string[]; period: MetricsPeriod; series: readonly ChartSeries[]; /** What the chart shows, for assistive technology. */ label: string }) {
   const [ref, width] = useWidth<HTMLDivElement>();
   const [hover, setHover] = useState<number | null>(null);
   const tipId = useId();
-  const n = days.length;
+  const n = periods.length;
+  const rows = series.filter((s) => !s.detailOnly);
 
   const innerW = Math.max(0, width - PAD_R);
   const band = n > 0 ? innerW / n : 0;
   const barW = Math.max(1, Math.min(MAX_BAR, band - 2));
-  const height = SERIES.length * (ROW_HEAD + ROW_H) + AXIS_H;
+  const height = rows.length * (ROW_HEAD + ROW_H) + AXIS_H;
   const tickStep = Math.max(1, Math.ceil(n / Math.max(2, Math.floor(innerW / 90))));
+
+  // Rows that name the same scale are drawn against the same maximum.
+  const scaleMax = new Map<string, number>();
+  for (const s of rows) {
+    if (!s.scale) continue;
+    scaleMax.set(s.scale, Math.max(scaleMax.get(s.scale) ?? 0, ...s.values.map(num)));
+  }
+  const maxOf = (s: ChartSeries): number => s.max ?? ((s.scale ? scaleMax.get(s.scale) : undefined) || Math.max(...s.values.map(num)) || 1);
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (n === 0) return;
@@ -149,8 +186,9 @@ export function DailyChart({ days }: { days: Day[] }) {
     }
   };
 
-  const hovered = hover !== null ? days[hover] : undefined;
-  const tipX = hover !== null ? Math.max(92, Math.min(Math.max(92, width - 92), hover * band + band / 2)) : 0;
+  const hovered = hover !== null && hover < n ? hover : null;
+  const tipX = hovered !== null ? Math.max(92, Math.min(Math.max(92, width - 92), hovered * band + band / 2)) : 0;
+  const unit = period === 'day' ? 'day' : period;
 
   return (
     <div
@@ -158,8 +196,8 @@ export function DailyChart({ days }: { days: Day[] }) {
       className="daily"
       tabIndex={0}
       role="group"
-      aria-label="Daily activity chart. Use the left and right arrow keys to read each day."
-      aria-describedby={hovered ? tipId : undefined}
+      aria-label={`${label}. Use the left and right arrow keys to read each ${unit}.`}
+      aria-describedby={hovered !== null ? tipId : undefined}
       onKeyDown={onKeyDown}
       onBlur={() => setHover(null)}
     >
@@ -169,7 +207,7 @@ export function DailyChart({ days }: { days: Day[] }) {
           height={height}
           className="daily__svg"
           role="img"
-          aria-label={`Runs, work items opened and work items completed per day over ${n} days`}
+          aria-label={`${rows.map((s) => s.label).join(', ')} per ${unit} over ${n} ${unit}s`}
           onPointerMove={(e) => {
             const rect = e.currentTarget.getBoundingClientRect();
             const i = Math.floor((e.clientX - rect.left) / band);
@@ -177,98 +215,94 @@ export function DailyChart({ days }: { days: Day[] }) {
           }}
           onPointerLeave={() => setHover(null)}
         >
-          {hover !== null && <rect className="daily__band" x={hover * band} y={ROW_HEAD} width={band} height={height - AXIS_H - ROW_HEAD} />}
-          {SERIES.map((series, row) => {
+          {hovered !== null && <rect className="daily__band" x={hovered * band} y={ROW_HEAD} width={band} height={height - AXIS_H - ROW_HEAD} />}
+          {rows.map((s, row) => {
             const top = row * (ROW_HEAD + ROW_H) + ROW_HEAD;
             const baseline = top + ROW_H;
-            const values = days.map((d) => Number(d[series.key]) || 0);
-            const max = Math.max(1, ...values);
-            const total = values.reduce((a, b) => a + b, 0);
+            const max = maxOf(s);
+            const format = s.format ?? formatCount;
             return (
-              <g key={series.key}>
+              <g key={s.key}>
                 <text className="daily__title" x={0} y={top - 10}>
-                  {series.label}
-                  <tspan className="daily__total"> {formatCount(total)} total</tspan>
+                  {s.label}
+                  {s.summary && <tspan className="daily__total"> {s.summary}</tspan>}
                 </text>
                 <line className="daily__grid" x1={0} x2={innerW} y1={top + 0.5} y2={top + 0.5} />
                 <text className="daily__tick" x={innerW + 6} y={top + 4}>
-                  {formatCount(max)}
+                  {format(max)}
                 </text>
-                {values.map((v, i) => {
+                {s.values.slice(0, n).map((raw, i) => {
+                  const v = num(raw);
                   if (v <= 0) return null;
-                  const h = Math.max(2, (v / max) * ROW_H);
+                  const h = Math.max(2, Math.min(1, v / max) * ROW_H);
                   const x = i * band + (band - barW) / 2;
-                  return <path key={i} className={i === hover ? 'daily__bar daily__bar--hover' : 'daily__bar'} d={barPath(x, baseline, barW, h)} />;
+                  return <path key={i} className={i === hovered ? 'daily__bar daily__bar--hover' : 'daily__bar'} d={barPath(x, baseline, barW, h)} />;
                 })}
                 <line className="daily__axis" x1={0} x2={innerW} y1={baseline + 0.5} y2={baseline + 0.5} />
               </g>
             );
           })}
-          {days.map((d, i) => {
+          {periods.map((p, i) => {
             if (i % tickStep !== 0) return null;
             const x = i * band + band / 2;
             // Keep the first and last labels inside the plot.
             const anchor = x < 24 ? 'start' : x > innerW - 24 ? 'end' : 'middle';
             return (
-              <text key={d.date} className="daily__tick" x={anchor === 'start' ? 0 : anchor === 'end' ? innerW : x} y={height - 6} textAnchor={anchor}>
-                {shortDay(d.date)}
+              <text key={p} className="daily__tick" x={anchor === 'start' ? 0 : anchor === 'end' ? innerW : x} y={height - 6} textAnchor={anchor}>
+                {shortPeriod(p, period)}
               </text>
             );
           })}
         </svg>
       )}
-      {hovered && (
+      {hovered !== null && (
         <div className="daily__tip" id={tipId} role="status" style={{ left: tipX }}>
-          <div className="daily__tip-date">{longDay(hovered.date)}</div>
-          {SERIES.map((s) => (
-            <div key={s.key} className="daily__tip-row">
-              <strong>{formatCount(Number(hovered[s.key]) || 0)}</strong>
-              <span>{s.label}</span>
-            </div>
-          ))}
-          <div className="daily__tip-row">
-            <strong>{formatCost(hovered.costUsd)}</strong>
-            <span>Cost</span>
-          </div>
+          <div className="daily__tip-date">{longPeriod(periods[hovered] ?? '', period)}</div>
+          {series.map((s) => {
+            const v = s.values[hovered];
+            return (
+              <div key={s.key} className="daily__tip-row">
+                <strong>{has(v) ? (s.format ?? formatCount)(v) : '—'}</strong>
+                <span>{s.label}</span>
+              </div>
+            );
+          })}
         </div>
       )}
     </div>
   );
 }
 
-/** The chart's table twin: every value, no hovering required. */
-export function DailyTable({ days }: { days: Day[] }) {
+/** The chart's table twin: every value, no hovering required. Newest period first. */
+export function PeriodTable({ periods, period, series }: { periods: readonly string[]; period: MetricsPeriod; series: readonly ChartSeries[] }) {
   return (
     <div className="table-wrap table-wrap--scroll">
       <table className="table">
         <thead>
           <tr>
-            <th scope="col">Day</th>
-            <th scope="col" className="num">
-              Runs
-            </th>
-            <th scope="col" className="num">
-              Opened
-            </th>
-            <th scope="col" className="num">
-              Completed
-            </th>
-            <th scope="col" className="num">
-              Cost
-            </th>
+            <th scope="col">{period === 'day' ? 'Day' : period === 'week' ? 'Week' : 'Month'}</th>
+            {series.map((s) => (
+              <th key={s.key} scope="col" className="num">
+                {s.label}
+              </th>
+            ))}
           </tr>
         </thead>
         <tbody>
-          {days
-            .slice()
+          {periods
+            .map((p, i) => ({ p, i }))
             .reverse()
-            .map((d) => (
-              <tr key={d.date}>
-                <td>{longDay(d.date)}</td>
-                <td className="num">{formatCount(d.runs)}</td>
-                <td className="num">{formatCount(d.opened)}</td>
-                <td className="num">{formatCount(d.completed)}</td>
-                <td className="num">{formatCost(d.costUsd)}</td>
+            .map(({ p, i }) => (
+              <tr key={p}>
+                <td>{longPeriod(p, period)}</td>
+                {series.map((s) => {
+                  const v = s.values[i];
+                  return (
+                    <td key={s.key} className="num">
+                      {has(v) ? (s.format ?? formatCount)(v) : '—'}
+                    </td>
+                  );
+                })}
               </tr>
             ))}
         </tbody>

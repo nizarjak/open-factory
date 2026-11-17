@@ -1,61 +1,30 @@
 /**
- * Definition editor: the factory's files, edited in the browser. Edits live in
- * local drafts until Save, which sends only what changed. A rejected save (422)
- * writes nothing and keeps every draft, with the problems shown per file.
+ * Definition: the factory's files. A definition this server manages is edited
+ * in the browser: edits live in local drafts until Save, which sends only what
+ * changed (with an optional commit message); a rejected save (422) writes nothing
+ * and keeps every draft, with the problems shown per file. Its History lists the
+ * commits and can restore one. A definition managed in GitHub is read-only here.
+ * The files are a tree with collapsible folders and a search over paths and contents
+ * (drafts included); opening a search result scrolls the editor to the first match.
  */
-import { useEffect, useMemo, useState, type FormEvent, type KeyboardEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { useBlocker } from 'react-router-dom';
-import type { DefinitionFile, Diagnostic } from '../types';
+import type { DefinitionFile, Diagnostic, FactoryDefinitionView } from '../types';
 import { api } from '../api/api';
-import { DiagnosticItem } from '../components/Diagnostics';
+import { diagnosticsOf } from '../api/client';
+import { ApiProblems, DiagnosticItem } from '../components/Diagnostics';
 import { Icon } from '../components/Icon';
-import { ConfirmButton, EmptyState, ErrorState, FormError, Loading, Page, PageHeader, TimeAgo } from '../components/ui';
+import { ManagedInGitHubNotice } from '../components/ManagedNotice';
+import { ConfirmButton, EmptyState, ErrorState, FormError, Loading, Page, PageHeader, Tabs, TimeAgo, type TabDef } from '../components/ui';
 import { useAction } from '../hooks/useAction';
 import { useTitle } from '../hooks/misc';
 import { useApi } from '../hooks/useApi';
 import { useUrlState } from '../hooks/useUrlState';
 import { plural } from '../lib/format';
-import { useFactories } from '../state/factories';
-import { useFactory } from './FactoryLayout';
-
-// ---------------------------------------------------------------- file tree
-
-interface TreeNode {
-  name: string;
-  path: string;
-  children: TreeNode[];
-  isFile: boolean;
-}
-
-function buildTree(paths: readonly string[]): TreeNode[] {
-  const root: TreeNode = { name: '', path: '', children: [], isFile: false };
-  for (const path of paths) {
-    const parts = path.split('/').filter(Boolean);
-    let node = root;
-    parts.forEach((part, i) => {
-      const isFile = i === parts.length - 1;
-      const childPath = parts.slice(0, i + 1).join('/');
-      let child = node.children.find((c) => c.name === part && c.isFile === isFile);
-      if (!child) {
-        child = { name: part, path: childPath, children: [], isFile };
-        node.children.push(child);
-      }
-      node = child;
-    });
-  }
-  const sort = (nodes: TreeNode[]) => {
-    // Folders first, then files; factory.yaml leads because everything hangs off it.
-    nodes.sort((a, b) => {
-      if (a.isFile !== b.isFile) return a.isFile ? 1 : -1;
-      if (a.name === 'factory.yaml') return -1;
-      if (b.name === 'factory.yaml') return 1;
-      return a.name.localeCompare(b.name);
-    });
-    for (const n of nodes) sort(n.children);
-  };
-  sort(root.children);
-  return root.children;
-}
+import { isManagedInGitHub } from '../state/factories';
+import { ancestorsOf, buildTree, FileTree, folderPaths, searchFiles } from './definition/FileTree';
+import { HistoryView } from './definition/HistoryView';
+import { useDefinition, useDefinitionControls, useFactory } from './FactoryLayout';
 
 /** Diagnostics name files relative to the factory; tolerate absolute or prefixed forms. */
 function diagnosticMatches(d: Diagnostic, path: string): boolean {
@@ -64,70 +33,46 @@ function diagnosticMatches(d: Diagnostic, path: string): boolean {
   return file === path || file.endsWith(`/${path}`);
 }
 
-interface TreeProps {
-  nodes: TreeNode[];
-  depth: number;
-  selected: string;
-  dirty: Set<string>;
-  added: Set<string>;
-  deleted: Set<string>;
-  problems: (path: string) => 'error' | 'warning' | undefined;
-  onSelect: (path: string) => void;
+/** Folders closed in the file tree, remembered per factory in this browser. */
+function collapsedKey(factoryUid: string): string {
+  return `wf.definition.collapsed.${factoryUid}`;
 }
 
-function Tree({ nodes, depth, ...rest }: TreeProps) {
-  const { selected, dirty, added, deleted, problems, onSelect } = rest;
-  return (
-    <ul className="tree" aria-label={depth === 0 ? 'Definition files' : undefined}>
-      {nodes.map((node) => {
-        if (!node.isFile) {
-          return (
-            <li key={`d:${node.path}`}>
-              <div className="tree__dir" style={{ paddingLeft: 10 + depth * 14 }}>
-                <Icon name="folder" size={14} />
-                {node.name}
-              </div>
-              <Tree nodes={node.children} depth={depth + 1} {...rest} />
-            </li>
-          );
-        }
-        const isDeleted = deleted.has(node.path);
-        const severity = problems(node.path);
-        const status = isDeleted ? 'deleted' : added.has(node.path) ? 'new' : dirty.has(node.path) ? 'modified' : '';
-        return (
-          <li key={`f:${node.path}`}>
-            <button
-              type="button"
-              aria-current={node.path === selected ? 'true' : undefined}
-              className={`tree__file${node.path === selected ? ' tree__file--active' : ''}${isDeleted ? ' tree__file--deleted' : ''}`}
-              style={{ paddingLeft: 10 + depth * 14 }}
-              title={node.path}
-              onClick={() => onSelect(node.path)}
-            >
-              <Icon name="file" size={14} />
-              <span className="tree__name">{node.name}</span>
-              {severity && (
-                <span className={severity === 'error' ? 'warn-dot' : 'warn-dot warn-dot--warning'}>
-                  <span className="sr-only">has {severity}s</span>
-                </span>
-              )}
-              {status && (
-                <span className={`tree__status tree__status--${status}`} title={status}>
-                  {status === 'new' ? 'N' : status === 'deleted' ? 'D' : 'M'}
-                  <span className="sr-only"> {status}</span>
-                </span>
-              )}
-            </button>
-          </li>
-        );
-      })}
-    </ul>
-  );
+function readCollapsed(factoryUid: string): Set<string> {
+  try {
+    const list: unknown = JSON.parse(window.localStorage.getItem(collapsedKey(factoryUid)) ?? '[]');
+    return new Set(Array.isArray(list) ? list.filter((x): x is string => typeof x === 'string') : []);
+  } catch {
+    return new Set();
+  }
 }
 
 // ---------------------------------------------------------------- editor
 
-function Editor({ path, value, readOnly, onChange, onSave }: { path: string; value: string; readOnly: boolean; onChange: (value: string) => void; onSave: () => void }) {
+interface Jump {
+  path: string;
+  /** Character range to bring into view. */
+  start: number;
+  end: number;
+  /** Changes with every request, so asking for the same place twice scrolls again. */
+  seq: number;
+}
+
+function Editor({ path, value, readOnly, deleted, jump, onChange, onSave }: { path: string; value: string; readOnly: boolean; /** Marked for deletion on save. */ deleted?: boolean; /** A search result to scroll to. */ jump?: Jump; onChange: (value: string) => void; onSave: () => void }) {
+  const ref = useRef<HTMLTextAreaElement | null>(null);
+  // Opening a file from a search result scrolls to the match and selects it, without taking focus from the tree.
+  const jumpSeq = jump && jump.path === path ? jump.seq : undefined;
+  useEffect(() => {
+    const ta = ref.current;
+    if (!ta || !jump || jumpSeq === undefined) return;
+    const lineHeight = parseFloat(getComputedStyle(ta).lineHeight) || 19;
+    const line = ta.value.slice(0, jump.start).split('\n').length - 1;
+    ta.setSelectionRange(jump.start, Math.min(jump.end, ta.value.length));
+    ta.scrollTop = Math.max(0, (line - 3) * lineHeight);
+    ta.scrollLeft = 0;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [jumpSeq, path]);
+
   /** Replaces [start, end) with `text` (empty text deletes the range). */
   const replaceRange = (ta: HTMLTextAreaElement, text: string, start: number, end: number) => {
     ta.setSelectionRange(start, end);
@@ -170,7 +115,8 @@ function Editor({ path, value, readOnly, onChange, onSave }: { path: string; val
   return (
     <textarea
       key={path}
-      className="editor__textarea"
+      ref={ref}
+      className={deleted ? 'editor__textarea editor__textarea--deleted' : 'editor__textarea'}
       aria-label={`Contents of ${path}`}
       aria-describedby="editor-hint"
       spellCheck={false}
@@ -195,11 +141,24 @@ function validateNewPath(path: string, existing: Set<string>): string {
   return '';
 }
 
+type ViewId = 'files' | 'history';
+const VIEWS: TabDef<ViewId>[] = [
+  { id: 'files', label: 'Files' },
+  { id: 'history', label: 'History' },
+];
+
 export function DefinitionPage() {
   const factory = useFactory();
-  const { upsert } = useFactories();
+  const definition = useDefinition();
+  const { setDefinition } = useDefinitionControls();
   useTitle(`Definition · ${factory.name}`);
   const [params, update] = useUrlState();
+  /** Managed in GitHub: shown as it is, changed there by pull request. */
+  const readOnly = isManagedInGitHub(factory);
+  const source = factory.x_wf.definition_source;
+  const valid = factory.x_wf.valid;
+  // History (and restoring from it) is for definitions this server keeps.
+  const view: ViewId = !readOnly && params.get('view') === 'history' ? 'history' : 'files';
 
   const query = useApi(`files:${factory.uid}`, async (signal) => (await api.files(factory.uid, signal)).files ?? []);
   const originals = useMemo(() => new Map((query.data ?? []).map((f) => [f.path, f.content])), [query.data]);
@@ -210,6 +169,8 @@ export function DefinitionPage() {
   /** Diagnostics from the last rejected save; they describe the drafts, not the disk. */
   const [rejected, setRejected] = useState<Diagnostic[] | undefined>(undefined);
   const [savedAt, setSavedAt] = useState<string | undefined>(undefined);
+  /** Optional commit message for the next save. */
+  const [message, setMessage] = useState('');
   const [newPath, setNewPath] = useState<string | null>(null);
   const [newPathError, setNewPathError] = useState('');
 
@@ -235,11 +196,60 @@ export function DefinitionPage() {
     '';
   const fallback = allPaths.includes('factory.yaml') ? 'factory.yaml' : (allPaths.slice().sort()[0] ?? '');
   const current = selected || (requested ? '' : fallback);
-  const select = (path: string) => update({ file: path }, { push: true });
+
+  // ---- tree: folders the user closed, and the search over paths and contents
+  const [collapsed, setCollapsed] = useState(() => readCollapsed(factory.uid));
+  const changeCollapsed = (change: (prev: Set<string>) => Set<string>) => {
+    setCollapsed((prev) => {
+      const next = change(prev);
+      try {
+        window.localStorage.setItem(collapsedKey(factory.uid), JSON.stringify([...next]));
+      } catch {
+        // Not persisted; fine.
+      }
+      return next;
+    });
+  };
+  const toggleFolder = (folder: string) =>
+    changeCollapsed((prev) => {
+      const next = new Set(prev);
+      if (next.has(folder)) next.delete(folder);
+      else next.add(folder);
+      return next;
+    });
+  const folders = useMemo(() => folderPaths(tree), [tree]);
+  // "Collapse all" leaves the open file's folders open, so those do not count against it.
+  const closable = folders.filter((f) => !ancestorsOf(current).includes(f));
+  const allCollapsed = closable.length > 0 && closable.every((f) => collapsed.has(f));
+  // The open file is never hidden inside a closed folder.
+  useEffect(() => {
+    const parents = ancestorsOf(current);
+    if (!parents.some((p) => collapsed.has(p))) return;
+    changeCollapsed((prev) => new Set([...prev].filter((p) => !parents.includes(p))));
+    // Only when the selection changes: closing the open file's folder by hand afterwards is allowed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [current]);
+
+  const [search, setSearch] = useState('');
+  const searchText = search.trim();
+  const hits = useMemo(
+    () => searchFiles(allPaths, (p) => drafts[p] ?? originals.get(p) ?? '', searchText),
+    [allPaths, drafts, originals, searchText],
+  );
+  const matchTotal = hits ? [...hits.values()].reduce((n, h) => n + h.count, 0) : 0;
+  const [jump, setJump] = useState<Jump | undefined>(undefined);
+
+  const select = (path: string) => {
+    const hit = hits?.get(path);
+    // From a search result, the editor scrolls to the first match; otherwise it opens at the top as usual.
+    const at = hit?.index;
+    setJump((j) => (at === undefined ? undefined : { path, start: at, end: at + searchText.length, seq: (j?.seq ?? 0) + 1 }));
+    update({ file: path }, { push: true });
+  };
 
   // Once every edit is saved, reverted or discarded, the rejection no longer describes anything.
   const activeRejected = changeCount > 0 ? rejected : undefined;
-  const diagnostics = activeRejected ?? factory.diagnostics;
+  const diagnostics = activeRejected ?? definition.diagnostics;
   const problems = (path: string): 'error' | 'warning' | undefined => {
     const list = diagnostics.filter((d) => diagnosticMatches(d, path));
     if (list.length === 0) return undefined;
@@ -268,14 +278,15 @@ export function DefinitionPage() {
     const files: DefinitionFile[] = [...dirty].filter((p) => !deleted.has(p)).map((path) => ({ path, content: drafts[path] ?? '' }));
     // Deleting a file that was never saved is just dropping its draft.
     const removed = [...deleted].filter((p) => originals.has(p));
-    return api.saveFiles(factory.uid, files, removed);
+    return api.saveFiles(factory.uid, files, removed, message);
   });
 
   const onSave = async () => {
-    if (changeCount === 0 || save.busy) return;
+    if (readOnly || changeCount === 0 || save.busy) return;
     const updated = await save.run();
     if (!updated) return;
-    upsert(updated);
+    setDefinition(updated);
+    setMessage('');
     // Fold the saved drafts into the cached files so the editor does not flash old content.
     const savedDrafts = drafts;
     const savedDeleted = deleted;
@@ -292,13 +303,14 @@ export function DefinitionPage() {
     query.refetch();
   };
 
-  // A 422 carries diagnostics; keep the drafts and show them.
+  // A rejected definition carries diagnostics; keep the drafts and show them.
   const saveError = save.error;
+  const saveRejected = saveError ? diagnosticsOf(saveError) : [];
   useEffect(() => {
     if (!saveError) return;
-    const body = saveError.body as { diagnostics?: Diagnostic[] } | undefined;
-    if (saveError.status === 422 && Array.isArray(body?.diagnostics)) {
-      setRejected(body.diagnostics);
+    const list = diagnosticsOf(saveError);
+    if (list.length > 0) {
+      setRejected(list);
       setSavedAt(undefined);
     }
   }, [saveError]);
@@ -307,13 +319,21 @@ export function DefinitionPage() {
   const onReload = async () => {
     const updated = await reload.run();
     if (!updated) return;
-    upsert(updated);
+    setDefinition(updated);
     setRejected(undefined);
     query.refetch();
   };
 
+  /** A restore replaced the files on the server: drop what the editor has cached. */
+  const onRestored = (updated: FactoryDefinitionView) => {
+    setDefinition(updated);
+    setRejected(undefined);
+    setSavedAt(undefined);
+    query.refetch();
+  };
+
   const onChange = (value: string) => {
-    if (!current) return;
+    if (!current || readOnly) return;
     setSavedAt(undefined);
     setDrafts((d) => ({ ...d, [current]: value }));
   };
@@ -382,18 +402,20 @@ export function DefinitionPage() {
         <div className="definition__tree">
           <div className="definition__tree-head">
             <span className="eyebrow">Files</span>
-            <button
-              type="button"
-              className="btn btn--sm btn--ghost"
-              onClick={() => {
-                setNewPath(newPath === null ? '' : null);
-                setNewPathError('');
-              }}
-            >
-              <Icon name="plus" size={14} /> New file
-            </button>
+            {!readOnly && (
+              <button
+                type="button"
+                className="btn btn--sm btn--ghost"
+                onClick={() => {
+                  setNewPath(newPath === null ? '' : null);
+                  setNewPathError('');
+                }}
+              >
+                <Icon name="plus" size={14} /> New file
+              </button>
+            )}
           </div>
-          {newPath !== null && (
+          {!readOnly && newPath !== null && (
             <form className="definition__new" onSubmit={onCreate}>
               <input
                 className="input input--sm input--mono"
@@ -420,12 +442,76 @@ export function DefinitionPage() {
               )}
             </form>
           )}
+          {allPaths.length > 0 && (
+            <div className="definition__search">
+              <label className="tree-search">
+                <Icon name="search" size={14} />
+                <span className="sr-only">Search file names and contents</span>
+                <input
+                  className="tree-search__input"
+                  type="search"
+                  placeholder="Search names and contents"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape' && search) {
+                      e.preventDefault();
+                      setSearch('');
+                    }
+                  }}
+                />
+              </label>
+              {hits ? (
+                <button type="button" className="btn btn--sm btn--ghost btn--icon" aria-label="Clear search" title="Clear search" onClick={() => setSearch('')}>
+                  <Icon name="x" size={14} />
+                </button>
+              ) : (
+                closable.length > 0 && (
+                  <button
+                    type="button"
+                    className="btn btn--sm btn--ghost btn--icon"
+                    aria-label={allCollapsed ? 'Expand all folders' : 'Collapse all folders'}
+                    title={allCollapsed ? 'Expand all folders' : 'Collapse all folders'}
+                    // The open file's folders stay open: it should not vanish from the tree.
+                    onClick={() => changeCollapsed(() => new Set(allCollapsed ? [] : closable))}
+                  >
+                    <Icon name={allCollapsed ? 'chevronDown' : 'chevronRight'} size={14} />
+                  </button>
+                )
+              )}
+              {hits && (
+                <p className="definition__search-count" role="status">
+                  {hits.size === 0
+                    ? 'No file matches.'
+                    : `${plural(hits.size, 'file')}${matchTotal > 0 ? ` · ${plural(matchTotal, 'match', 'matches')} in contents` : ', by name'}`}
+                </p>
+              )}
+            </div>
+          )}
           {allPaths.length === 0 ? (
             <EmptyState compact title="No files">
-              This factory folder is empty. Use New file to add <code>factory.yaml</code>.
+              {readOnly ? 'No definition files were found at this location in the repository.' : (
+                <>
+                  This factory folder is empty. Use New file to add <code>factory.yaml</code>.
+                </>
+              )}
             </EmptyState>
           ) : (
-            <Tree nodes={tree} depth={0} selected={current} dirty={dirty} added={added} deleted={deleted} problems={problems} onSelect={select} />
+            hits?.size !== 0 && (
+              <FileTree
+                nodes={tree}
+                selected={current}
+                dirty={dirty}
+                added={added}
+                deleted={deleted}
+                problems={problems}
+                collapsed={collapsed}
+                onToggle={toggleFolder}
+                hits={hits}
+                queryLength={searchText.length}
+                onSelect={select}
+              />
+            )
           )}
         </div>
 
@@ -434,10 +520,10 @@ export function DefinitionPage() {
             <EmptyState icon="file" title={requested ? 'That file is not part of this definition' : 'Select a file'}>
               {requested ? (
                 <>
-                  <code>{requested}</code> does not exist here. Pick a file on the left, or create it with New file.
+                  <code>{requested}</code> does not exist here. Pick a file on the left{readOnly ? '' : ', or create it with New file'}.
                 </>
               ) : (
-                'Pick a file on the left to view or edit it.'
+                `Pick a file on the left to view ${readOnly ? '' : 'or edit '}it.`
               )}
             </EmptyState>
           ) : (
@@ -452,7 +538,9 @@ export function DefinitionPage() {
                   <span className="tree__status tree__status--modified">modified</span>
                 ) : null}
                 <span className="editor__spacer" />
-                {isDeleted ? (
+                {readOnly ? (
+                  <span className="muted">Read-only</span>
+                ) : isDeleted ? (
                   <button type="button" className="btn btn--sm" onClick={onRestore}>
                     <Icon name="undo" size={14} /> Restore
                   </button>
@@ -469,9 +557,15 @@ export function DefinitionPage() {
                   </>
                 )}
               </div>
-              <Editor path={current} value={content} readOnly={isDeleted} onChange={onChange} onSave={() => void onSave()} />
+              <Editor path={current} value={content} readOnly={readOnly || isDeleted} deleted={isDeleted} jump={jump} onChange={onChange} onSave={() => void onSave()} />
               <div className="editor__hint" id="editor-hint">
-                <kbd>Tab</kbd> indents two spaces · <kbd>Esc</kbd> leaves the editor · <kbd>Ctrl</kbd>/<kbd>⌘</kbd> + <kbd>S</kbd> saves
+                {readOnly ? (
+                  'This file is managed in GitHub. Change it there through a pull request.'
+                ) : (
+                  <>
+                    <kbd>Tab</kbd> indents two spaces · <kbd>Esc</kbd> leaves the editor · <kbd>Ctrl</kbd>/<kbd>⌘</kbd> + <kbd>S</kbd> saves
+                  </>
+                )}
               </div>
               {currentDiagnostics.length > 0 && (
                 <ul className="diag-list diag-list--editor" aria-label={`Problems in ${current}`}>
@@ -495,9 +589,27 @@ export function DefinitionPage() {
           title="Definition"
           meta={
             <>
-              <code>{factory.path}</code>
+              {readOnly ? (
+                <span>
+                  <code>{source.repo ?? 'GitHub'}</code>
+                  {source.path ? (
+                    <>
+                      {' '}
+                      / <code>{source.path}</code>
+                    </>
+                  ) : null}{' '}
+                  @ <code>{source.branch}</code>
+                </span>
+              ) : (
+                <code>{definition.path}</code>
+              )}
+              {source.head_sha && (
+                <span>
+                  commit <code title={source.head_sha}>{source.head_sha.slice(0, 8)}</code>
+                </span>
+              )}
               <span>
-                loaded <TimeAgo ts={factory.loadedAt} />
+                loaded <TimeAgo ts={definition.loaded_at} />
               </span>
               {changeCount > 0 ? (
                 <span className="unsaved">{plural(changeCount, 'unsaved change')}</span>
@@ -510,20 +622,44 @@ export function DefinitionPage() {
           }
           actions={
             <>
-              <button type="button" className="btn btn--sm" disabled={reload.busy} onClick={() => void onReload()} title="Re-read the files from disk and re-validate">
-                <Icon name="refresh" size={14} /> {reload.busy ? 'Reloading…' : 'Reload from disk'}
+              <button
+                type="button"
+                className="btn btn--sm"
+                disabled={reload.busy}
+                onClick={() => void onReload()}
+                title={readOnly ? 'Read the definition from the repository again and re-validate' : 'Re-read the files from disk and re-validate'}
+              >
+                <Icon name="refresh" size={14} /> {reload.busy ? 'Reloading…' : readOnly ? 'Sync from GitHub' : 'Reload from disk'}
               </button>
-              {changeCount > 0 && (
+              {!readOnly && changeCount > 0 && (
                 <ConfirmButton className="btn btn--sm" confirmLabel="Confirm: discard all edits" onConfirm={onDiscardAll}>
                   Discard changes
                 </ConfirmButton>
               )}
-              <button type="button" className="btn btn--sm btn--primary" disabled={changeCount === 0 || save.busy} onClick={() => void onSave()}>
-                {save.busy ? 'Saving…' : changeCount > 0 ? `Save ${plural(changeCount, 'change')}` : 'Save'}
-              </button>
+              {!readOnly && changeCount > 0 && (
+                <input
+                  className="input input--sm definition__message"
+                  aria-label="Commit message (optional)"
+                  placeholder="Describe this change (optional)"
+                  maxLength={200}
+                  value={message}
+                  onChange={(e) => setMessage(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void onSave();
+                  }}
+                />
+              )}
+              {!readOnly && (
+                <button type="button" className="btn btn--sm btn--primary" disabled={changeCount === 0 || save.busy} onClick={() => void onSave()}>
+                  {save.busy ? 'Saving…' : changeCount > 0 ? `Save ${plural(changeCount, 'change')}` : 'Save'}
+                </button>
+              )}
             </>
           }
         />
+
+        <ManagedInGitHubNotice factory={factory}>The files below are shown as they are on the production branch and cannot be edited here.</ManagedInGitHubNotice>
+        {!readOnly && <Tabs tabs={VIEWS} value={view} onChange={(id) => update({ view: id === 'files' ? null : id, commit: null }, { push: true })} label="Definition views" />}
 
         {blocker.state === 'blocked' && (
           <div className="banner banner--warn" role="alertdialog" aria-label="Unsaved changes">
@@ -537,18 +673,18 @@ export function DefinitionPage() {
             </button>
           </div>
         )}
-        <FormError error={reload.error} />
-        {saveError && !(saveError.status === 422 && rejectedCount > 0) && <FormError error={saveError} />}
+        <ApiProblems error={reload.error} factoryUid={factory.uid} />
+        {saveError && !(saveRejected.length > 0 && rejectedCount > 0) && <FormError error={saveError} />}
 
-        {(activeRejected !== undefined || otherDiagnostics.length > 0 || !factory.valid) && (
-          <section className={activeRejected !== undefined || !factory.valid ? 'diag-banner diag-banner--error' : 'diag-banner'} aria-label="Definition diagnostics">
+        {view === 'files' && (activeRejected !== undefined || otherDiagnostics.length > 0 || !valid) && (
+          <section className={activeRejected !== undefined || !valid ? 'diag-banner diag-banner--error' : 'diag-banner'} aria-label="Definition diagnostics">
             <div className="diag-banner__head">
               <Icon name="warning" />
               <strong>
                 {activeRejected !== undefined
                   ? `Save rejected: nothing was written. Fix ${plural(rejectedCount, 'problem')} and save again; your edits are kept.`
-                  : !factory.valid
-                    ? 'The files on disk are invalid. The last valid definition is still running.'
+                  : !valid
+                    ? `The files ${readOnly ? 'in the repository' : 'on disk'} are invalid. The last valid definition is still running.`
                     : otherDiagnostics.some((d) => d.severity === 'error')
                       ? 'The definition has errors.'
                       : 'The definition has warnings.'}
@@ -564,7 +700,7 @@ export function DefinitionPage() {
           </section>
         )}
 
-        {body}
+        {view === 'history' ? <HistoryView factoryUid={factory.uid} headSha={source.head_sha} unsavedChanges={changeCount} onRestored={onRestored} /> : body}
       </div>
     </Page>
   );

@@ -3,9 +3,9 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { serve } from '@hono/node-server';
-import type { Config } from '../config.js';
+import type { Config, DefinitionConfig } from '../config.js';
 import { Engine } from '../core/engine.js';
-import { SqliteStore } from '../core/store.js';
+import { SqliteStore, type Store } from '../core/store.js';
 import { Worker } from '../worker/worker.js';
 import { createApp } from './app.js';
 
@@ -26,28 +26,31 @@ function initSandboxRepos(cfg: Config) {
   }
 }
 
-function report(engine: Engine, dir: string) {
-  const f = engine.loadFactory(dir);
+const where = (d: DefinitionConfig) => d.path ?? `${d.git!.url}${d.git!.directory ? ` (${d.git!.directory})` : ''}`;
+
+function report(engine: Engine, src: DefinitionConfig) {
+  const f = engine.loadFactory(src);
   const errors = f.diagnostics.filter((d) => d.severity === 'error');
   const warnings = f.diagnostics.length - errors.length;
-  console.log(`  ${f.valid ? '✓' : '✗'} ${f.uid}  ${dir}${warnings ? `  (${warnings} warning${warnings > 1 ? 's' : ''})` : ''}`);
+  console.log(`  ${f.valid ? '✓' : '✗'} ${f.definition?.factory.name ?? '(invalid)'}  ${f.uid}  ${where(src)}${warnings ? `  (${warnings} warning${warnings > 1 ? 's' : ''})` : ''}`);
   for (const d of errors) console.log(`      ${d.file}${d.path ? ` › ${d.path}` : ''}: ${d.message}`);
   return f;
 }
 
 export async function start(cfg: Config, opts: { watch: boolean }) {
   fs.mkdirSync(cfg.dataDir, { recursive: true });
-  const store = new SqliteStore(path.join(cfg.dataDir, 'factory.db'));
-  const engine = new Engine(store, cfg);
+  const store: Store = cfg.databaseUrl ? await (await import('../core/store-pg.js')).PgStore.open(cfg.databaseUrl) : new SqliteStore(path.join(cfg.dataDir, 'factory.db'));
+  const engine = await new Engine(store, cfg).init();
 
   console.log(`warp-factories ${VERSION} (${cfg.mode})`);
   initSandboxRepos(cfg);
   if (!cfg.definitions.length) console.log('  no factory definitions configured — pass --definition <dir> or create one with `wf init <dir>`');
-  for (const dir of cfg.definitions) {
+  const definitions = () => [...cfg.definitions, ...engine.created.filter((d) => !cfg.definitions.some((x) => x.path === d.path))];
+  for (const src of definitions()) {
     try {
-      report(engine, dir);
+      report(engine, src);
     } catch (e) {
-      console.log(`  ✗ ${dir}: ${(e as Error).message}`);
+      console.log(`  ✗ ${where(src)}: ${(e as Error).message}`);
     }
   }
   await engine.recover();
@@ -62,23 +65,31 @@ export async function start(cfg: Config, opts: { watch: boolean }) {
   const worker = cfg.embeddedWorker ? new Worker(engine, cfg, 'embedded') : undefined;
   worker?.start();
 
+  let lastSweep = 0;
   const scheduler = setInterval(() => {
     engine.tickSchedules().catch((e) => console.error(`[scheduler] ${(e as Error).message}`));
     engine.improve.tick().catch((e) => console.error(`[self-improvement] ${(e as Error).message}`));
+    engine.defs.tick().catch((e) => console.error(`[definitions] ${(e as Error).message}`));
+    // Retention is swept about once an hour.
+    if (Date.now() - lastSweep > 3_600_000) {
+      lastSweep = Date.now();
+      engine.sweepRetention().catch((e) => console.error(`[retention] ${(e as Error).message}`));
+    }
   }, 15_000);
   await engine.tickSchedules();
 
   const watchers: fs.FSWatcher[] = [];
   if (opts.watch) {
-    for (const dir of cfg.definitions) {
-      if (!fs.existsSync(dir)) continue;
+    for (const src of cfg.definitions) {
+      const dir = src.path;
+      if (!dir || !fs.existsSync(dir)) continue;
       let timer: NodeJS.Timeout | undefined;
       watchers.push(fs.watch(dir, { recursive: true }, () => {
         clearTimeout(timer);
         timer = setTimeout(() => {
           console.log('definition changed, reloading');
           try {
-            report(engine, dir);
+            report(engine, src);
           } catch (e) {
             console.log(`  ✗ ${(e as Error).message}`);
           }

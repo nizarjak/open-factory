@@ -3,8 +3,9 @@
  * tones, each with its own glyph so state never depends on color alone.
  */
 import type { ReactNode } from 'react';
-import type { Artifact, BenchmarkRunState, RunState, Score, Stage, TrialScoring, TrialState, WebhookDelivery } from '../types';
+import type { BenchmarkRunState, BenchmarkTrialScoringState, BenchmarkTrialState, FactoryTaskStage, RunState, WebhookDelivery } from '../types';
 import { titleCase } from '../lib/format';
+import { stageLabel } from '../lib/stages';
 
 export type Tone = 'queued' | 'progress' | 'waiting' | 'ok' | 'fail' | 'muted';
 
@@ -77,12 +78,15 @@ export function Pill({
   );
 }
 
-const RUN_STATE: Record<RunState, { tone: Tone; label: string }> = {
+const RUN_STATE: Record<RunState, { tone: Tone; label: string; title?: string }> = {
   QUEUED: { tone: 'queued', label: 'Queued' },
+  PENDING: { tone: 'queued', label: 'Queued' },
+  CLAIMED: { tone: 'queued', label: 'Starting' },
   INPROGRESS: { tone: 'progress', label: 'In progress' },
-  WAITING: { tone: 'waiting', label: 'Waiting' },
+  BLOCKED: { tone: 'waiting', label: 'Blocked', title: 'Waiting for a person to answer or approve' },
   SUCCEEDED: { tone: 'ok', label: 'Succeeded' },
   FAILED: { tone: 'fail', label: 'Failed' },
+  ERROR: { tone: 'fail', label: 'Error' },
   CANCELLED: { tone: 'muted', label: 'Cancelled' },
 };
 
@@ -96,24 +100,26 @@ export function runStateLabel(state: string): string {
 
 export function RunStatePill({ state }: { state: RunState }) {
   return (
-    <Pill tone={runStateTone(state)} pulse={state === 'INPROGRESS'}>
+    <Pill tone={runStateTone(state)} pulse={state === 'INPROGRESS'} title={RUN_STATE[state]?.title}>
       {runStateLabel(state)}
     </Pill>
   );
 }
 
-export function ScorePill({ score }: { score: Pick<Score, 'state' | 'passed' | 'error'> }) {
-  if (score.state === 'PENDING') return <Pill tone="queued">Pending</Pill>;
-  if (score.state === 'RUNNING') return <Pill tone="progress" pulse>Scoring</Pill>;
-  if (score.state === 'ERROR') return <Pill tone="fail" title={score.error}>Error</Pill>;
-  if (score.passed === true) return <Pill tone="ok">Pass</Pill>;
-  if (score.passed === false) return <Pill tone="fail">Fail</Pill>;
+/** A scorer's verdict on a run: pass or fail once scored, otherwise where the attempt stands. */
+export function ScorePill({ status, outcome, error }: { status: 'scored' | 'failed' | 'in_flight'; outcome?: 'pass' | 'fail' | null; error?: string | null }) {
+  if (status === 'in_flight') return <Pill tone="progress" pulse>Scoring</Pill>;
+  if (status === 'failed') return <Pill tone="fail" title={error ?? undefined}>Error</Pill>;
+  if (outcome === 'pass') return <Pill tone="ok">Pass</Pill>;
+  if (outcome === 'fail') return <Pill tone="fail">Fail</Pill>;
   return <Pill tone="muted">Done</Pill>;
 }
 
-export function ArtifactStatePill({ state }: { state: Artifact['state'] }) {
-  if (state === 'MERGED') return <Pill tone="ok">Merged</Pill>;
-  if (state === 'CLOSED') return <Pill tone="muted">Closed</Pill>;
+/** State of a pull request or branch: `open`, `draft`, `merged`, `closed`. */
+export function ArtifactStatePill({ state }: { state: string }) {
+  if (state === 'merged') return <Pill tone="ok">Merged</Pill>;
+  if (state === 'closed') return <Pill tone="muted">Closed</Pill>;
+  if (state === 'draft') return <Pill tone="queued">Draft</Pill>;
   return <Pill tone="progress">Open</Pill>;
 }
 
@@ -123,44 +129,52 @@ export function DeliveryPill({ status }: { status: WebhookDelivery['status'] }) 
   return <Pill tone="muted">Deduplicated</Pill>;
 }
 
-const TRIAL_STATE: Record<TrialState, { tone: Tone; label: string; title?: string }> = {
-  PENDING: { tone: 'queued', label: 'Pending' },
-  RUNNING: { tone: 'progress', label: 'Running' },
-  SUCCEEDED: { tone: 'ok', label: 'Succeeded' },
-  BLOCKED: { tone: 'waiting', label: 'Blocked', title: 'The agent stopped at a human gate. What it produced is still scored.' },
-  FAILED: { tone: 'fail', label: 'Failed', title: 'The trial failed, so there is nothing to score.' },
-  CANCELLED: { tone: 'muted', label: 'Cancelled', title: 'The trial was cancelled, so there is nothing to score.' },
+const TRIAL_STATE: Record<BenchmarkTrialState | 'blocked', { tone: Tone; label: string; title?: string }> = {
+  pending: { tone: 'queued', label: 'Pending' },
+  running: { tone: 'progress', label: 'Running' },
+  succeeded: { tone: 'ok', label: 'Succeeded' },
+  blocked: { tone: 'waiting', label: 'Blocked', title: 'The agent stopped at a human gate. What it produced is still scored.' },
+  failed: { tone: 'fail', label: 'Failed', title: 'The trial failed, so there is nothing to score.' },
+  cancelled: { tone: 'muted', label: 'Cancelled', title: 'The trial was cancelled, so there is nothing to score.' },
 };
 
-export function TrialStatePill({ state }: { state: TrialState }) {
-  const s = TRIAL_STATE[state] ?? { tone: 'queued' as Tone, label: titleCase(String(state)) };
+/** `blocked` is this server's extension (`x_wf.blocked`): Warp's state for such a trial is `succeeded`. */
+export function TrialStatePill({ state, blocked }: { state: BenchmarkTrialState; blocked?: boolean }) {
+  const s = TRIAL_STATE[blocked ? 'blocked' : state] ?? { tone: 'queued' as Tone, label: titleCase(String(state)) };
   return (
-    <Pill tone={s.tone} pulse={state === 'RUNNING'} title={s.title}>
+    <Pill tone={s.tone} pulse={state === 'running'} title={s.title}>
       {s.label}
     </Pill>
   );
 }
 
 const BENCHMARK_STATE: Record<BenchmarkRunState, { tone: Tone; label: string }> = {
-  PENDING: { tone: 'queued', label: 'Pending' },
-  RUNNING: { tone: 'progress', label: 'Running' },
-  SCORING: { tone: 'progress', label: 'Scoring' },
-  COMPLETED: { tone: 'ok', label: 'Completed' },
-  FAILED: { tone: 'fail', label: 'Failed' },
-  CANCELLED: { tone: 'muted', label: 'Cancelled' },
+  pending: { tone: 'queued', label: 'Pending' },
+  running: { tone: 'progress', label: 'Running' },
+  scoring: { tone: 'progress', label: 'Scoring' },
+  completed: { tone: 'ok', label: 'Completed' },
+  failed: { tone: 'fail', label: 'Failed' },
+  cancelled: { tone: 'muted', label: 'Cancelled' },
 };
 
 export function BenchmarkStatePill({ state }: { state: BenchmarkRunState }) {
   const s = BENCHMARK_STATE[state] ?? { tone: 'queued' as Tone, label: titleCase(String(state)) };
   return (
-    <Pill tone={s.tone} pulse={state === 'RUNNING' || state === 'SCORING'}>
+    <Pill tone={s.tone} pulse={state === 'running' || state === 'scoring'}>
       {s.label}
     </Pill>
   );
 }
 
+/** What the scoring pills read from a trial's scoring entry (status or full result). */
+export interface ScoringMarkInput {
+  state: BenchmarkTrialScoringState | null;
+  outcome?: 'pass' | 'fail' | null;
+  label?: string | null;
+}
+
 /** How one scorer stands on one trial: its verdict once scored, otherwise why there is none (yet). */
-export function scoringMark(s: Pick<TrialScoring, 'state' | 'outcome' | 'label'> | undefined): { tone: Tone; label: string; pulse?: boolean } {
+export function scoringMark(s: ScoringMarkInput | undefined): { tone: Tone; label: string; pulse?: boolean } {
   if (!s) return { tone: 'muted', label: 'Not scored' };
   switch (s.state) {
     case 'scored':
@@ -178,11 +192,11 @@ export function scoringMark(s: Pick<TrialScoring, 'state' | 'outcome' | 'label'>
     case 'not_scoreable':
       return { tone: 'muted', label: 'Not scoreable: the trial failed or was cancelled' };
     default:
-      return { tone: 'muted', label: String(s.state) };
+      return { tone: 'muted', label: s.state ? String(s.state) : 'Not scored' };
   }
 }
 
-export function TrialScoringPill({ scoring }: { scoring: Pick<TrialScoring, 'state' | 'outcome' | 'label'> }) {
+export function TrialScoringPill({ scoring }: { scoring: ScoringMarkInput }) {
   const m = scoringMark(scoring);
   const short =
     scoring.state === 'scored'
@@ -216,7 +230,7 @@ export function Mark({ tone, label, pulse }: { tone: Tone; label: string; pulse?
 }
 
 /** Stages are positions, not states: a quiet tag, with terminal stages tinted. */
-export function StageTag({ stage }: { stage: Stage }) {
+export function StageTag({ stage }: { stage: FactoryTaskStage }) {
   const mod = stage === 'COMPLETE' ? ' stage-tag--done' : stage === 'CANCELLED' ? ' stage-tag--cancelled' : '';
-  return <span className={`stage-tag${mod}`}>{stage}</span>;
+  return <span className={`stage-tag${mod}`}>{stageLabel(stage)}</span>;
 }

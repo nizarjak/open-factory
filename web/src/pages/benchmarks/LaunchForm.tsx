@@ -3,15 +3,17 @@
  * scorers judge the trials, which tasks run, and how many times each.
  */
 import { useState, type FormEvent } from 'react';
-import type { BenchmarkConfiguration, BenchmarkRun, BenchmarkSuiteView, FactoryView, LaunchBenchmarkRunRequest, ServerInfo } from '../../types';
-import { CORRECTNESS_SCORER } from '../../types';
+import type { BenchmarkConfigurationInput, BenchmarkSuiteDetail, Factory, LaunchBenchmarkRunRequest, ModelInfo, RouterView } from '../../types';
 import { api } from '../../api/api';
 import { ApiProblems } from '../../components/Diagnostics';
 import { Icon } from '../../components/Icon';
 import { ModelPicker } from '../../components/ModelPicker';
 import { useAction } from '../../hooks/useAction';
-import { useServerInfo } from '../../hooks/useServerInfo';
+import { useApi } from '../../hooks/useApi';
+import { useModels, useServerInfo } from '../../hooks/useServerInfo';
+import { CORRECTNESS_NAME } from '../../lib/benchmarks';
 import { plural } from '../../lib/format';
+import { useDefinition } from '../FactoryLayout';
 
 const MAX_CONFIGURATIONS = 6;
 const MAX_REPETITIONS = 10;
@@ -23,7 +25,17 @@ interface Override {
 }
 interface PinDraft extends Override {
   key: number;
+  /** UID of the pinned agent. */
   agent: string;
+}
+
+/** The option lists of the override pickers. */
+interface Options {
+  models: readonly ModelInfo[];
+  /** The factory's model routers: a configuration may pin an agent to one, as to a model. */
+  routers: readonly RouterView[];
+  harnesses: readonly string[];
+  efforts: readonly string[];
 }
 interface ConfigDraft extends Override {
   key: number;
@@ -33,23 +45,24 @@ interface ConfigDraft extends Override {
 
 let nextKey = 1;
 
-function draftsFrom(presets: readonly BenchmarkConfiguration[], suiteAgent: string): ConfigDraft[] {
+function draftsFrom(presets: readonly BenchmarkConfigurationInput[], suiteAgentUid: string): ConfigDraft[] {
   if (presets.length === 0) return [{ key: nextKey++, name: 'Current settings', harness: '', model: '', effort: '', pins: [] }];
-  return presets.slice(0, MAX_CONFIGURATIONS).map((c) => {
-    // A preset may pin the suite's own agent in `agents`; that is the same thing as the root
+  return presets.slice(0, MAX_CONFIGURATIONS).map((c, i) => {
+    const pins = c.agent_configs ?? [];
+    // A preset may pin the suite's own agent in `agent_configs`; that is the same thing as the root
     // override, so show it on the suite-agent row instead of as a second row for one agent.
-    const own = (c.agents ?? []).find((p) => p.agent === suiteAgent);
-    const rootSet = Boolean(c.harness || c.model || c.effort);
+    const own = pins.find((p) => p.agent_uid === suiteAgentUid);
+    const rootSet = Boolean(c.harness || c.model || c.x_wf_effort);
     const root = own && !rootSet ? own : c;
     return {
       key: nextKey++,
-      name: c.name,
+      name: c.display_name ?? `Configuration ${i + 1}`,
       harness: root.harness ?? '',
       model: root.model ?? '',
-      effort: root.effort ?? '',
-      pins: (c.agents ?? [])
+      effort: root.x_wf_effort ?? '',
+      pins: pins
         .filter((p) => p !== own || rootSet)
-        .map((p) => ({ key: nextKey++, agent: p.agent, harness: p.harness ?? '', model: p.model ?? '', effort: p.effort ?? '' })),
+        .map((p) => ({ key: nextKey++, agent: p.agent_uid, harness: p.harness ?? '', model: p.model ?? '', effort: p.x_wf_effort ?? '' })),
     };
   });
 }
@@ -57,19 +70,18 @@ function draftsFrom(presets: readonly BenchmarkConfiguration[], suiteAgent: stri
 function OverrideFields({
   value,
   onChange,
-  info,
+  options,
   label,
   modelRequired,
 }: {
   value: Override;
   onChange: (change: Partial<Override>) => void;
-  info: ServerInfo | undefined;
+  options: Options;
   /** Whose settings these are, for accessible names. */
   label: string;
   modelRequired?: boolean;
 }) {
-  const harnesses = info?.harnesses ?? [];
-  const efforts = info?.efforts ?? [];
+  const { harnesses, efforts } = options;
   return (
     <>
       <select className="input input--sm" aria-label={`${label}: harness`} value={value.harness} onChange={(e) => onChange({ harness: e.target.value })}>
@@ -86,7 +98,8 @@ function OverrideFields({
         label={`${label}: model`}
         value={value.model}
         onChange={(model) => onChange({ model })}
-        models={info?.models ?? []}
+        models={options.models}
+        routers={options.routers}
         emptyLabel={modelRequired ? undefined : "Keep agent's model"}
       />
       <select className="input input--sm" aria-label={`${label}: effort`} value={value.effort} onChange={(e) => onChange({ effort: e.target.value })}>
@@ -107,25 +120,36 @@ export function LaunchForm({
   onLaunched,
   onCancel,
 }: {
-  factory: FactoryView;
-  suite: BenchmarkSuiteView;
-  onLaunched: (run: BenchmarkRun) => void;
+  factory: Factory;
+  suite: BenchmarkSuiteDetail;
+  /** Called with the UID of the new run. */
+  onLaunched: (runUid: string) => void;
   onCancel: () => void;
 }) {
   const info = useServerInfo();
-  const [configs, setConfigs] = useState<ConfigDraft[]>(() => draftsFrom(suite.configurations, suite.agent));
+  const { models } = useModels();
+  const { agents, routers } = useDefinition();
+  const options: Options = { models, routers, harnesses: info.data?.harnesses ?? [], efforts: info.data?.efforts ?? [] };
+  // The factory's own scorers, for "only these". Correctness is not one of them: it always runs.
+  const scorerList = useApi(`scorers:${factory.uid}`, (signal) => api.scorers(factory.uid, signal));
+  const suiteAgent = suite.x_wf.agent_name;
+  const agentName = (uid: string) => agents.find((a) => a.uid === uid)?.name ?? uid;
+
+  const [configs, setConfigs] = useState<ConfigDraft[]>(() => draftsFrom(suite.configurations ?? [], suite.agent_uid));
   const [displayName, setDisplayName] = useState('');
   const [repetitions, setRepetitions] = useState('1');
   const [scorerMode, setScorerMode] = useState<'all' | 'selected'>('all');
+  /** Scorer UIDs. */
   const [scorers, setScorers] = useState<Set<string>>(new Set());
+  /** Task UIDs left out of the run. */
   const [skippedTasks, setSkippedTasks] = useState<Set<string>>(new Set());
   const [problem, setProblem] = useState('');
 
-  const otherAgents = factory.agents.map((a) => a.name).filter((n) => n !== suite.agent);
-  const taskSlugs = suite.tasks.map((t) => t.slug).filter((slug) => !skippedTasks.has(slug));
+  const otherAgents = agents.map((a) => a.uid).filter((uid) => uid !== suite.agent_uid);
+  const taskUids = suite.tasks.map((t) => t.uid).filter((uid) => !skippedTasks.has(uid));
   const reps = Number(repetitions);
   const repsValid = Number.isInteger(reps) && reps >= 1 && reps <= MAX_REPETITIONS;
-  const trialCount = configs.length * taskSlugs.length * (repsValid ? reps : 0);
+  const trialCount = configs.length * taskUids.length * (repsValid ? reps : 0);
   const scorerCount = scorerMode === 'selected' ? scorers.size + 1 : undefined;
 
   const patchConfig = (key: number, change: Partial<ConfigDraft>) => setConfigs((list) => list.map((c) => (c.key === key ? { ...c, ...change } : c)));
@@ -135,14 +159,14 @@ export function LaunchForm({
   const addPin = (config: ConfigDraft) => {
     const free = otherAgents.find((a) => !config.pins.some((p) => p.agent === a));
     if (!free) return;
-    const view = factory.agents.find((a) => a.name === free);
-    patchConfig(config.key, { pins: [...config.pins, { key: nextKey++, agent: free, harness: '', model: view?.resolvedModel || view?.model || '', effort: '' }] });
+    const view = agents.find((a) => a.uid === free);
+    patchConfig(config.key, { pins: [...config.pins, { key: nextKey++, agent: free, harness: '', model: view?.x_wf.resolved_model || view?.base_model || '', effort: '' }] });
   };
 
-  const launch = useAction((body: LaunchBenchmarkRunRequest) => api.launchBenchmark(factory.uid, suite.slug, body));
+  const launch = useAction((body: LaunchBenchmarkRunRequest) => api.launchBenchmark(factory.uid, suite.uid, body));
 
   const build = (): LaunchBenchmarkRunRequest | string => {
-    if (taskSlugs.length === 0) return 'Select at least one task to run.';
+    if (taskUids.length === 0) return 'Select at least one task to run.';
     if (!repsValid) return `Repetitions must be a whole number from 1 to ${MAX_REPETITIONS}.`;
     const names = configs.map((c) => c.name.trim());
     if (names.some((n) => !n)) return 'Every configuration needs a name; results are reported under it.';
@@ -165,17 +189,18 @@ export function LaunchForm({
     }
     const body: LaunchBenchmarkRunRequest = {
       configurations: configs.map((c) => ({
-        name: c.name.trim(),
+        display_name: c.name.trim(),
         ...(c.harness ? { harness: c.harness } : {}),
         ...(c.model.trim() ? { model: c.model.trim() } : {}),
-        ...(c.effort ? { effort: c.effort } : {}),
-        agents: c.pins.map((p) => ({ agent: p.agent, ...(p.harness ? { harness: p.harness } : {}), model: p.model.trim(), ...(p.effort ? { effort: p.effort } : {}) })),
+        ...(c.effort ? { x_wf_effort: c.effort } : {}),
+        // An empty harness keeps the agent's own.
+        agent_configs: c.pins.map((p) => ({ agent_uid: p.agent, harness: p.harness, model: p.model.trim(), ...(p.effort ? { x_wf_effort: p.effort } : {}) })),
       })),
-      repetitionCount: reps,
+      repetition_count: reps,
     };
-    if (displayName.trim()) body.displayName = displayName.trim();
-    if (scorerMode === 'selected') body.scorerSelection = [...scorers];
-    if (skippedTasks.size > 0) body.tasks = taskSlugs;
+    if (displayName.trim()) body.display_name = displayName.trim();
+    if (scorerMode === 'selected') body.scorer_selection = [...scorers];
+    if (skippedTasks.size > 0) body.tasks = taskUids;
     return body;
   };
 
@@ -188,7 +213,7 @@ export function LaunchForm({
     }
     setProblem('');
     const run = await launch.run(body);
-    if (run) onLaunched(run);
+    if (run) onLaunched(run.uid);
   };
 
   const toggle = (set: Set<string>, value: string): Set<string> => {
@@ -232,17 +257,18 @@ export function LaunchForm({
                 </div>
                 <div className="cfg__grid">
                   <span className="cfg__agent" title="The agent this suite evaluates">
-                    <code>{suite.agent}</code>
+                    <code>{suiteAgent}</code>
                     <span className="muted">suite agent</span>
                   </span>
-                  <OverrideFields value={c} onChange={(change) => patchConfig(c.key, change)} info={info.data} label={`${c.name || `Configuration ${index + 1}`}, ${suite.agent}`} />
+                  <OverrideFields value={c} onChange={(change) => patchConfig(c.key, change)} options={options} label={`${c.name || `Configuration ${index + 1}`}, ${suiteAgent}`} />
                   <span />
                   {c.pins.map((p) => (
                     <PinRow
                       key={p.key}
                       pin={p}
                       agents={otherAgents.filter((a) => a === p.agent || !c.pins.some((x) => x.agent === a))}
-                      info={info.data}
+                      agentName={agentName}
+                      options={options}
                       configName={c.name || `Configuration ${index + 1}`}
                       onChange={(change) => patchPin(c.key, p.key, change)}
                       onRemove={() => patchConfig(c.key, { pins: c.pins.filter((x) => x.key !== p.key) })}
@@ -275,7 +301,7 @@ export function LaunchForm({
             <label className="check">
               <input type="checkbox" checked disabled />
               <span>
-                {CORRECTNESS_SCORER} <span className="muted">(always on: grades each trial against its task's success criteria)</span>
+                {CORRECTNESS_NAME} <span className="muted">(always on: grades each trial against its task's success criteria)</span>
               </span>
             </label>
             <label className="check">
@@ -290,13 +316,15 @@ export function LaunchForm({
             </label>
           </div>
           {scorerMode === 'selected' &&
-            (factory.scorers.length === 0 ? (
-              <p className="field__hint">This factory defines no scorers, so only {CORRECTNESS_SCORER} can run. Choose all applicable scorers.</p>
+            (scorerList.data === undefined ? (
+              <p className="field__hint">{scorerList.error ? `Could not load the scorers: ${scorerList.error.message}` : 'Loading scorers…'}</p>
+            ) : scorerList.data.length === 0 ? (
+              <p className="field__hint">This factory defines no scorers, so only {CORRECTNESS_NAME} can run. Choose all applicable scorers.</p>
             ) : (
               <div className="check-list check-list--indent">
-                {factory.scorers.map((s) => (
-                  <label key={s.name} className="check">
-                    <input type="checkbox" checked={scorers.has(s.name)} onChange={() => setScorers((prev) => toggle(prev, s.name))} />
+                {scorerList.data.map((s) => (
+                  <label key={s.scorer_uid} className="check">
+                    <input type="checkbox" checked={scorers.has(s.scorer_uid)} onChange={() => setScorers((prev) => toggle(prev, s.scorer_uid))} />
                     {s.name}
                   </label>
                 ))}
@@ -306,13 +334,13 @@ export function LaunchForm({
 
         <fieldset className="fieldset">
           <legend className="field__label">
-            Tasks <span className="field__optional">{taskSlugs.length} of {suite.tasks.length}</span>
+            Tasks <span className="field__optional">{taskUids.length} of {suite.tasks.length}</span>
           </legend>
           <div className="check-list check-list--stack">
             {suite.tasks.map((t) => (
-              <label key={t.slug} className="check">
-                <input type="checkbox" checked={!skippedTasks.has(t.slug)} onChange={() => setSkippedTasks((prev) => toggle(prev, t.slug))} />
-                {t.title || t.slug}
+              <label key={t.uid} className="check">
+                <input type="checkbox" checked={!skippedTasks.has(t.uid)} onChange={() => setSkippedTasks((prev) => toggle(prev, t.uid))} />
+                {t.title || t.x_wf.slug}
               </label>
             ))}
           </div>
@@ -345,7 +373,7 @@ export function LaunchForm({
       <div className="launch-summary" role="status">
         <strong>{plural(trialCount, 'trial')}</strong>
         <span>
-          {plural(configs.length, 'configuration')} × {plural(taskSlugs.length, 'task')} × {repsValid ? plural(reps, 'repetition') : '? repetitions'}
+          {plural(configs.length, 'configuration')} × {plural(taskUids.length, 'task')} × {repsValid ? plural(reps, 'repetition') : '? repetitions'}
         </span>
         <span className="muted">
           Each trial is a full agent run, and then {scorerCount === undefined ? 'every applicable scorer judges it' : `${plural(scorerCount, 'scorer')} judge it`}. Both cost tokens.
@@ -373,15 +401,17 @@ export function LaunchForm({
 function PinRow({
   pin,
   agents,
-  info,
+  agentName,
+  options,
   configName,
   onChange,
   onRemove,
 }: {
   pin: PinDraft;
-  /** Agents this row may choose: its own, plus those not pinned elsewhere in the configuration. */
+  /** UIDs of the agents this row may choose: its own, plus those not pinned elsewhere in the configuration. */
   agents: string[];
-  info: ServerInfo | undefined;
+  agentName: (uid: string) => string;
+  options: Options;
   configName: string;
   onChange: (change: Partial<PinDraft>) => void;
   onRemove: () => void;
@@ -390,14 +420,14 @@ function PinRow({
     <>
       <select className="input input--sm" aria-label={`${configName}: pinned agent`} value={pin.agent} onChange={(e) => onChange({ agent: e.target.value })}>
         {/* A preset may pin an agent that no longer exists; keep it visible rather than silently changing it. */}
-        {[...new Set([pin.agent, ...agents])].map((a) => (
-          <option key={a} value={a}>
-            {a}
+        {[...new Set([pin.agent, ...agents])].map((uid) => (
+          <option key={uid} value={uid}>
+            {agentName(uid)}
           </option>
         ))}
       </select>
-      <OverrideFields value={pin} onChange={onChange} info={info} label={`${configName}, ${pin.agent}`} modelRequired />
-      <button type="button" className="btn btn--sm btn--ghost btn--icon" aria-label={`Unpin ${pin.agent}`} onClick={onRemove}>
+      <OverrideFields value={pin} onChange={onChange} options={options} label={`${configName}, ${agentName(pin.agent)}`} modelRequired />
+      <button type="button" className="btn btn--sm btn--ghost btn--icon" aria-label={`Unpin ${agentName(pin.agent)}`} onClick={onRemove}>
         <Icon name="x" size={14} />
       </button>
     </>

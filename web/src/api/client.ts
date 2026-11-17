@@ -1,27 +1,33 @@
 /** Low-level fetch wrapper: base path, query strings, bearer auth, uniform errors. */
-import type { Diagnostic } from '../types';
+import type { ApiErrorBody, Diagnostic } from '../types';
 import { auth } from './auth';
 
 export const API_BASE = '/api/v1';
 
-export type QueryParams = Record<string, string | number | boolean | null | undefined>;
+type QueryValue = string | number | boolean | null | undefined;
+/** A list is sent as a repeated parameter (`?include=a&include=b`). */
+export type QueryParams = Record<string, QueryValue | readonly QueryValue[]>;
 
 export class ApiError extends Error {
   readonly status: number;
+  /** Warp's error code, e.g. `resource_not_found` (the last segment of the problem's `type`). */
   readonly code: string;
-  /** Parsed response body, when there was one (e.g. `diagnostics` on a 422). */
+  /** Machine-readable reason some 409/422 responses carry, e.g. `managed_in_github`. */
+  readonly reason: string | undefined;
+  /** Parsed problem document, when there was one (e.g. `diagnostics` on a 422). */
   readonly body: unknown;
 
-  constructor(status: number, code: string, message: string, body?: unknown) {
+  constructor(status: number, code: string, message: string, body?: unknown, reason?: string) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
     this.body = body;
+    this.reason = reason;
   }
 }
 
-/** Definition problems attached to a 422 response (nothing was written), if any. */
+/** Definition problems attached to a rejected change (nothing was written), if any. */
 export function diagnosticsOf(error: ApiError | undefined | null): Diagnostic[] {
   const list = (error?.body as { diagnostics?: unknown } | undefined)?.diagnostics;
   if (!Array.isArray(list)) return [];
@@ -39,8 +45,10 @@ export function buildUrl(path: string, query?: QueryParams): string {
   const params = new URLSearchParams();
   if (query) {
     for (const [k, v] of Object.entries(query)) {
-      if (v === undefined || v === null || v === '') continue;
-      params.set(k, String(v));
+      for (const one of Array.isArray(v) ? (v as readonly QueryValue[]) : [v as QueryValue]) {
+        if (one === undefined || one === null || one === '') continue;
+        params.append(k, String(one));
+      }
     }
   }
   const qs = params.toString();
@@ -50,11 +58,29 @@ export function buildUrl(path: string, query?: QueryParams): string {
 export interface RequestOptions {
   query?: QueryParams;
   body?: unknown;
+  headers?: Record<string, string>;
   signal?: AbortSignal;
 }
 
+/** Reads an RFC 7807 problem document (`application/problem+json`) into an ApiError. */
+function problemError(res: Response, body: unknown): ApiError {
+  const p = (body && typeof body === 'object' ? body : {}) as Partial<ApiErrorBody>;
+  const slug = typeof p.type === 'string' ? p.type.split('/').pop() : undefined;
+  const code = slug ? slug.replace(/-/g, '_') : `http_${res.status}`;
+  const message =
+    (typeof p.detail === 'string' && p.detail) ||
+    (typeof p.error === 'string' && p.error) ||
+    (typeof p.title === 'string' && p.title) ||
+    (res.status === 401
+      ? 'This server requires an API key.'
+      : res.status >= 502 && res.status <= 504
+        ? 'The server is not responding. Is `wf dev` running?'
+        : `Request failed (${res.status} ${res.statusText || 'error'}).`);
+  return new ApiError(res.status, code, message, body, typeof p.reason === 'string' ? p.reason : undefined);
+}
+
 export async function request<T>(method: string, path: string, opts: RequestOptions = {}): Promise<T> {
-  const headers: Record<string, string> = { Accept: 'application/json' };
+  const headers: Record<string, string> = { Accept: 'application/json', ...opts.headers };
   const key = auth.getKey();
   if (key) headers.Authorization = `Bearer ${key}`;
   if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
@@ -84,17 +110,7 @@ export async function request<T>(method: string, path: string, opts: RequestOpti
 
   if (!res.ok) {
     if (res.status === 401) auth.requireKey();
-    const err = (body as { error?: { code?: unknown; message?: unknown } } | undefined)?.error;
-    const code = typeof err?.code === 'string' ? err.code : `http_${res.status}`;
-    const message =
-      typeof err?.message === 'string' && err.message
-        ? err.message
-        : res.status === 401
-          ? 'This server requires an API key.'
-          : res.status >= 502 && res.status <= 504
-            ? 'The server is not responding. Is `wf dev` running?'
-            : `Request failed (${res.status} ${res.statusText || 'error'}).`;
-    throw new ApiError(res.status, code, message, body);
+    throw problemError(res, body);
   }
 
   if (res.status === 204 || !text) return undefined as T;

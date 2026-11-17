@@ -1,11 +1,12 @@
-/** Home: the personal inbox. Work items grouped by what they are waiting for. */
+/** Home: the personal inbox. Tasks grouped by what they are waiting for. */
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import type { HomeRow } from '../types';
-import { api, type HomeStatus } from '../api/api';
-import { ATTENTION_LABEL, AttentionPanel } from '../components/AttentionActions';
+import type { HomeRow, HomeStatus } from '../types';
+import { api } from '../api/api';
+import { isOpen, notificationFlavor, notificationLabel, NotificationPanel } from '../components/NotificationActions';
 import { Composer } from '../components/Composer';
 import { Icon } from '../components/Icon';
+import { parseScope, ScopeToggle } from '../components/ScopeToggle';
 import { RunStatePill, StageTag } from '../components/StatePill';
 import { StageTracker } from '../components/StageTracker';
 import { Thread } from '../components/Thread';
@@ -13,8 +14,9 @@ import { Async, EmptyState, ErrorState, Loading, Page, PageHeader, TimeAgo } fro
 import { useDebouncedCallback, useEscape, useTitle } from '../hooks/misc';
 import { useApi } from '../hooks/useApi';
 import { useUrlState } from '../hooks/useUrlState';
-import { useWorkItemDetail } from '../hooks/useWorkItemDetail';
+import { useTaskDetail } from '../hooks/useTaskDetail';
 import { formatCost } from '../lib/format';
+import { runAgent, runError } from '../lib/runs';
 import { useLiveEvent } from '../live/hooks';
 import { useFactories } from '../state/factories';
 
@@ -32,9 +34,9 @@ const EMPTY: Record<HomeStatus, { title: string; text: string }> = {
     text: 'When an agent has a question, a spec to approve or a finished change to hand off, it shows up here.',
   },
   ACTIVE: { title: 'No work in progress', text: 'Start a request and the factory will pick it up.' },
-  COMPLETE: { title: 'Nothing completed yet', text: 'Work items land here once their change is merged or closed.' },
-  BLOCKED: { title: 'Nothing is blocked', text: 'Work items that cannot continue without outside help are listed here.' },
-  FAILED: { title: 'No failures', text: 'Work items whose runs failed are listed here so you can retry or dismiss them.' },
+  COMPLETE: { title: 'Nothing completed yet', text: 'Tasks land here once their change is merged or closed.' },
+  BLOCKED: { title: 'Nothing is blocked', text: 'Tasks that cannot continue without outside help are listed here.' },
+  FAILED: { title: 'No failures', text: 'Tasks whose runs failed are listed here so you can retry or dismiss them.' },
 };
 
 function parseStatus(value: string | null): HomeStatus {
@@ -42,33 +44,35 @@ function parseStatus(value: string | null): HomeStatus {
 }
 
 function WaitingFor({ row }: { row: HomeRow }) {
-  const open = (row.attention ?? []).filter((a) => a.status === 'OPEN');
+  const open = (row.notifications ?? []).filter(isOpen);
   if (open.length > 0) {
     return (
       <ul className="inbox-row__waiting">
-        {open.map((a) => (
-          <li key={a.id} className={`waiting waiting--${a.kind.toLowerCase()}`}>
-            <span className="waiting__kind">{ATTENTION_LABEL[a.kind] ?? a.kind}</span>
-            <span className="waiting__title">{a.title}</span>
+        {open.map((n) => (
+          <li key={n.notification_uid} className={`waiting waiting--${notificationFlavor(n)}`}>
+            <span className="waiting__kind">{notificationLabel(n)}</span>
+            <span className="waiting__title">{n.title}</span>
           </li>
         ))}
       </ul>
     );
   }
+  const summary = row.task.description;
   if (row.status === 'COMPLETE') {
-    return <div className="inbox-row__summary">{row.workItem.summary || 'Completed.'}</div>;
+    return <div className="inbox-row__summary">{summary || 'Completed.'}</div>;
   }
-  if (row.rootRun?.error && (row.status === 'FAILED' || row.status === 'BLOCKED')) {
-    return <div className="inbox-row__summary">{row.rootRun.error}</div>;
+  const error = row.root_run ? runError(row.root_run) : undefined;
+  if (error && (row.status === 'FAILED' || row.status === 'BLOCKED')) {
+    return <div className="inbox-row__summary">{error}</div>;
   }
-  if (row.workItem.summary) return <div className="inbox-row__summary">{row.workItem.summary}</div>;
+  if (summary) return <div className="inbox-row__summary">{summary}</div>;
   return null;
 }
 
 function Row({ row, selected, onSelect }: { row: HomeRow; selected: boolean; onSelect: () => void }) {
   const { nameOf } = useFactories();
-  const item = row.workItem;
-  const unread = (row.attention ?? []).some((a) => a.status === 'OPEN' && !a.readAt);
+  const task = row.task;
+  const unread = (row.notifications ?? []).some((n) => isOpen(n) && n.is_read === false);
   return (
     <li>
       <button
@@ -80,70 +84,73 @@ function Row({ row, selected, onSelect }: { row: HomeRow; selected: boolean; onS
         <span className="inbox-row__marker" aria-hidden="true" />
         <span className="inbox-row__main">
           <span className="inbox-row__title">
-            {item.title || 'Untitled request'}
+            {task.title || 'Untitled request'}
             {unread && <span className="sr-only"> (unread)</span>}
           </span>
           <WaitingFor row={row} />
         </span>
         <span className="inbox-row__facts">
-          <span className="inbox-row__factory">{nameOf(item.factoryUid)}</span>
-          <StageTag stage={item.stage} />
-          {row.status === 'ACTIVE' && row.rootRun && <RunStatePill state={row.rootRun.state} />}
+          <span className="inbox-row__factory">{nameOf(task.factory_uid)}</span>
+          <StageTag stage={task.stage} />
+          {row.status === 'ACTIVE' && row.root_run && <RunStatePill state={row.root_run.state} />}
           <span className="num" title="Cost so far">
-            {formatCost(row.costUsd)}
+            {formatCost(row.cost_usd)}
           </span>
-          <TimeAgo ts={item.updatedAt ?? item.createdAt} />
+          <TimeAgo ts={task.updated_at ?? task.created_at} />
         </span>
       </button>
     </li>
   );
 }
 
-function WorkItemPane({ id, onClose, onChanged }: { id: string; onClose: () => void; onChanged: () => void }) {
-  const query = useWorkItemDetail(id);
+function TaskPane({ uid, onClose, onChanged }: { uid: string; onClose: () => void; onChanged: () => void }) {
+  const query = useTaskDetail(uid);
   const { nameOf } = useFactories();
   useEscape(onClose);
+  const detail = query.data;
+  const rootRunId = detail?.task.current_run?.run_id ?? detail?.task.run_id;
+  const lead = detail?.runs.find((r) => r.run_id === rootRunId);
 
   return (
-    <aside className="pane" aria-label="Work item">
+    <aside className="pane" aria-label="Task">
       <div className="pane__bar">
-        <Link to={`/work/${encodeURIComponent(id)}`} className="btn btn--sm">
-          Open work item
+        <Link to={`/tasks/${encodeURIComponent(uid)}`} className="btn btn--sm">
+          Open task
         </Link>
         <button type="button" className="btn btn--sm btn--ghost btn--icon" aria-label="Close pane" onClick={onClose}>
           <Icon name="x" />
         </button>
       </div>
-      {query.data === undefined ? (
+      {detail === undefined ? (
         query.error ? (
           <ErrorState error={query.error} onRetry={query.refetch} />
         ) : (
-          <Loading label="Loading work item" />
+          <Loading label="Loading task" />
         )
       ) : (
         <div className="pane__body">
           <div className="pane__head">
-            <div className="eyebrow">{nameOf(query.data.workItem.factoryUid)}</div>
-            <h2 className="pane__title">{query.data.workItem.title || 'Untitled request'}</h2>
-            <StageTracker stage={query.data.workItem.stage} compact />
+            <div className="eyebrow">{nameOf(detail.task.factory_uid)}</div>
+            <h2 className="pane__title">{detail.task.title || 'Untitled request'}</h2>
+            <StageTracker stage={detail.task.stage} compact />
           </div>
-          <AttentionPanel
-            items={query.data.attention}
-            artifacts={query.data.artifacts}
+          <NotificationPanel
+            items={detail.notifications}
+            artifacts={detail.artifacts}
             onChanged={(item) => {
-              query.patchAttention(item);
+              query.patchNotification(item);
               onChanged();
             }}
           />
           <div className="pane__section">
             <h3 className="eyebrow">Conversation</h3>
-            <Thread messages={query.data.thread} />
+            <Thread messages={detail.thread} />
             <Composer
               label="Follow-up message"
-              placeholder={`Send a follow-up to ${query.data.runs.find((r) => r.id === query.data?.workItem.rootRunId)?.agentName ?? 'the foreman'}…`}
+              placeholder={`Send a follow-up to ${(lead && runAgent(lead)) || 'the foreman'}…`}
               rows={2}
               onSend={async (message) => {
-                await api.sendWorkItemMessage(id, message);
+                await api.sendTaskMessage(uid, message);
                 query.refetch();
               }}
             />
@@ -162,6 +169,8 @@ export function HomePage() {
   const factory = params.get('factory') ?? '';
   const q = params.get('q') ?? '';
   const selected = params.get('item') ?? '';
+  // Home is personal, as in Warp: the work you started. "Team" shows everyone's.
+  const scope = parseScope(params.get('scope'));
 
   // The search box is local state, written to the URL after a pause in typing.
   const [search, setSearch] = useState(q);
@@ -172,12 +181,12 @@ export function HomePage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [search]);
 
-  const query = useApi(`home:${status}:${factory}:${q}`, (signal) => api.home({ status, factory, q }, signal), {
+  const query = useApi(`home:${scope}:${status}:${factory}:${q}`, (signal) => api.home({ status, factory_uid: factory, q, scope }, signal), {
     keepPrevious: true,
   });
   const refetchSoon = useDebouncedCallback(query.refetch, 500);
   useLiveEvent((event) => {
-    if (event.type === 'attention' || event.type === 'work_item' || event.type === 'run') refetchSoon();
+    if (event.type === 'notification' || event.type === 'task' || event.type === 'run') refetchSoon();
   });
 
   const counts = query.data?.counts ?? {};
@@ -186,8 +195,12 @@ export function HomePage() {
     <Page fill>
       <div className="inbox">
         <div className="inbox__top">
-          <PageHeader title="Home" meta={<span className="muted">Work that needs you, and everything else in flight.</span>} />
+          <PageHeader
+            title="Home"
+            meta={<span className="muted">{scope === 'mine' ? 'Work you started: what needs you, and everything else in flight.' : 'Everyone’s work on this team: what needs a person, and everything else in flight.'}</span>}
+          />
           <div className="toolbar">
+            <ScopeToggle value={scope} onChange={(s) => update({ scope: s === 'mine' ? null : s, item: null })} label="Whose work" />
             <div className="chips" role="group" aria-label="Status">
               {STATUSES.map((s) => (
                 <button
@@ -205,7 +218,7 @@ export function HomePage() {
             <div className="toolbar__spacer" />
             <label className="search">
               <Icon name="search" size={14} />
-              <span className="sr-only">Search work items</span>
+              <span className="sr-only">Search tasks</span>
               <input
                 type="search"
                 className="search__input"
@@ -235,10 +248,11 @@ export function HomePage() {
                 const rows = data.rows ?? [];
                 if (rows.length === 0) {
                   const filtered = Boolean(q || factory);
+                  const elsewhere = !filtered && scope === 'mine';
                   return (
                     <EmptyState
                       icon="inbox"
-                      title={filtered ? 'No work items match these filters' : EMPTY[status].title}
+                      title={filtered ? 'No tasks match these filters' : EMPTY[status].title}
                       action={
                         filtered ? (
                           <button
@@ -259,6 +273,16 @@ export function HomePage() {
                       }
                     >
                       {filtered ? 'Try a different search or factory.' : EMPTY[status].text}
+                      {elsewhere && (
+                        <>
+                          {' '}
+                          This is your own work;{' '}
+                          <button type="button" className="link-btn" onClick={() => update({ scope: 'team', item: null })}>
+                            show the team’s
+                          </button>
+                          .
+                        </>
+                      )}
                     </EmptyState>
                   );
                 }
@@ -266,10 +290,10 @@ export function HomePage() {
                   <ul className="inbox-list">
                     {rows.map((row) => (
                       <Row
-                        key={row.workItem.id}
+                        key={row.task.uid}
                         row={row}
-                        selected={row.workItem.id === selected}
-                        onSelect={() => update({ item: row.workItem.id === selected ? null : row.workItem.id })}
+                        selected={row.task.uid === selected}
+                        onSelect={() => update({ item: row.task.uid === selected ? null : row.task.uid })}
                       />
                     ))}
                   </ul>
@@ -277,7 +301,7 @@ export function HomePage() {
               }}
             </Async>
           </div>
-          {selected && <WorkItemPane key={selected} id={selected} onClose={() => update({ item: null })} onChanged={refetchSoon} />}
+          {selected && <TaskPane key={selected} uid={selected} onClose={() => update({ item: null })} onChanged={refetchSoon} />}
         </div>
       </div>
     </Page>

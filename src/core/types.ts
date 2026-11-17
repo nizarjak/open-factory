@@ -1,13 +1,26 @@
 /**
- * Domain and API types shared by the control plane, the worker and the web UI.
- * The web app imports this file type-only, so keep it free of runtime imports.
+ * The control plane's own records and the types its modules exchange. What goes over HTTP is
+ * defined separately in src/api/types.ts and produced from these by src/server/wire.ts.
  */
 
-export type RunState = 'QUEUED' | 'INPROGRESS' | 'WAITING' | 'SUCCEEDED' | 'FAILED' | 'CANCELLED';
-export const ACTIVE_RUN_STATES: RunState[] = ['QUEUED', 'INPROGRESS', 'WAITING'];
+/**
+ * Internal run states. On the wire these become Warp's RunState: WAITING (idle while child
+ * runs work) is reported as INPROGRESS, and BLOCKED means a person has to answer or approve.
+ */
+export type RunState = 'QUEUED' | 'INPROGRESS' | 'WAITING' | 'BLOCKED' | 'SUCCEEDED' | 'FAILED' | 'CANCELLED';
 
-export type Stage = 'INTAKE' | 'TRIAGE' | 'SPEC' | 'IMPLEMENT' | 'REVIEW' | 'HANDOFF' | 'COMPLETE' | 'CANCELLED';
-export const STAGES: Stage[] = ['INTAKE', 'TRIAGE', 'SPEC', 'IMPLEMENT', 'REVIEW', 'HANDOFF', 'COMPLETE', 'CANCELLED'];
+/** Warp's FactoryTaskStage. A task starts in TRIAGE; a handed-off change waits in REVIEW. */
+export type Stage = 'TRIAGE' | 'SPEC' | 'IMPLEMENT' | 'REVIEW' | 'COMPLETE' | 'CANCELLED';
+export const STAGES: Stage[] = ['TRIAGE', 'SPEC', 'IMPLEMENT', 'REVIEW', 'COMPLETE', 'CANCELLED'];
+export const TERMINAL_STAGES: Stage[] = ['COMPLETE', 'CANCELLED'];
+
+/** Who is acting: a person, or an API key acting for the team. */
+export interface Principal {
+  type: 'user' | 'service_account';
+  uid: string;
+  displayName?: string;
+  email?: string;
+}
 
 export type AgentType = 'FOREMAN' | 'TRIAGE' | 'SPEC' | 'IMPLEMENT' | 'REVIEW' | 'VERIFY' | 'CUSTOM';
 
@@ -24,27 +37,44 @@ export interface Source {
   actor?: string;
 }
 
-export interface WorkItem {
+/** A factory task (the docs' "work item"): one request, bound to the conversation of its root run. */
+export interface Task {
+  /** Public UID. */
   id: string;
   factoryUid: string;
+  /** Conversation of the root run. */
+  conversationId: string;
+  /** The run the task was created from. Never changes; `rootRunId` is the current top-level run. */
+  runId: string;
+  rootRunId: string;
   title: string;
+  description?: string;
   prompt: string;
   stage: Stage;
   source: Source;
+  /** `<source>:<id>`, e.g. `linear:PAY-123`; minted as `adhoc:<id>` when the caller gave none. */
   ticketRef?: string;
   ticketUrl?: string;
-  rootRunId: string;
-  summary?: string;
+  createdBy?: Principal;
   createdAt: string;
   updatedAt: string;
   completedAt?: string;
+  /** Soft delete: hidden from reads, the conversation may be bound to a new task. */
+  deletedAt?: string;
+  /** Set when the task took over the conversation of a deleted one: it keeps that task's workspace and branch. */
+  workspaceId?: string;
 }
 
 export interface Run {
   id: string;
   factoryUid: string;
-  workItemId: string;
+  taskId: string;
+  /** One conversation per run: follow-ups continue it. */
+  conversationId: string;
   parentRunId?: string;
+  /** Top-level run of the orchestration tree (its own id for a root run). */
+  rootRunId: string;
+  createdBy?: Principal;
   agentName: string;
   agentType: AgentType;
   title: string;
@@ -82,7 +112,7 @@ export type NewRunEvent = Omit<RunEvent, 'id' | 'runId' | 'ts'> & { ts?: string 
 /** The human-facing conversation of a work item (requester <-> foreman). */
 export interface ThreadMessage {
   id: string;
-  workItemId: string;
+  taskId: string;
   ts: string;
   role: 'human' | 'agent' | 'system';
   author: string;
@@ -93,20 +123,27 @@ export interface ThreadMessage {
 
 export type AttentionKind = 'QUESTION' | 'SPEC_REVIEW' | 'PR_REVIEW' | 'DEFINITION_REVIEW' | 'BLOCKED' | 'FAILED';
 
-/** A change to the factory's own definition files that an agent proposes; applied only when a person approves it. */
+/**
+ * A change to the factory's own definition that an agent proposes on a branch of the definition
+ * repository. It takes effect only when a person approves it and the branch is merged.
+ */
 export interface DefinitionProposal {
   summary: string;
-  /** New or changed files, with their full new content. */
-  files: DefinitionFile[];
-  deleted: string[];
-  /** Unified diff against the definition as it was when the proposal was made. */
+  branch: string;
+  branchUid: string;
+  baseSha: string | null;
+  headSha: string | null;
+  /** Pull request carrying the change, when the definition is managed in GitHub. */
+  pullRequestUrl?: string;
+  files: { path: string; status: 'added' | 'modified' | 'deleted' }[];
+  /** Unified diff against the production branch. */
   diff: string;
 }
 
 export interface AttentionItem {
   id: string;
   factoryUid: string;
-  workItemId: string;
+  taskId: string;
   runId: string;
   kind: AttentionKind;
   title: string;
@@ -126,9 +163,16 @@ export interface AttentionItem {
 export interface Artifact {
   id: string;
   factoryUid: string;
-  workItemId: string;
+  taskId: string;
   runId: string;
-  kind: 'PULL_REQUEST' | 'BRANCH' | 'SPEC' | 'LINK';
+  /** SCREENSHOT and FILE are evidence an agent uploaded (a recording is a FILE); their bytes are in the blob store under the artifact's id. */
+  kind: 'PULL_REQUEST' | 'BRANCH' | 'SPEC' | 'LINK' | 'SCREENSHOT' | 'FILE';
+  filename?: string;
+  mimeType?: string;
+  sizeBytes?: number;
+  description?: string;
+  /** Readable without signing in (the "embed" attachment mode). */
+  public?: boolean;
   title: string;
   url?: string;
   /** `owner/name` of a factory repository. */
@@ -137,8 +181,29 @@ export interface Artifact {
   base?: string;
   path?: string;
   state: 'OPEN' | 'MERGED' | 'CLOSED';
+  /** A pull request that is not ready for review yet. */
+  draft?: boolean;
   createdAt: string;
   mergedAt?: string;
+  closedAt?: string;
+  /** What the code host reported about a pull request. Absent until an integration fills it in. */
+  facts?: PullRequestFacts;
+}
+
+/** Pull request details collected from code-host webhooks; everything is optional because events arrive piecemeal. */
+export interface PullRequestFacts {
+  title?: string;
+  authorLogin?: string;
+  additions?: number;
+  deletions?: number;
+  changedFiles?: number;
+  commits?: number;
+  firstHumanReviewAt?: string;
+  updatedAt?: string;
+  /** Counts of what people did on the pull request, keyed as in Warp's human_interactions. */
+  interactions?: Partial<Record<'opened' | 'code_push' | 'review_approved' | 'review_changes_requested' | 'review_commented' | 'comment' | 'review_comment' | 'pr_action', number>>;
+  /** False when the pull request existed before this server started watching it. */
+  historyComplete?: boolean;
 }
 
 export interface Score {
@@ -154,6 +219,8 @@ export interface Score {
   error?: string;
   /** Cost of the judge call, when the harness reports it. */
   costUsd?: number;
+  /** Tool calls the judge made, when it worked as an agent. */
+  toolCalls?: number;
   trigger?: 'automatic' | 'manual' | 'benchmark';
   /** Set when the score belongs to a benchmark trial rather than production work. */
   benchmarkRunId?: string;
@@ -185,120 +252,18 @@ export interface AutomationFire {
   ts: string;
   summary: string;
   runId?: string;
-  workItemId?: string;
+  taskId?: string;
   /** True when the event continued an existing work item instead of starting one. */
   continued?: boolean;
 }
 
-// ---------------------------------------------------------------- definition views
+// ---------------------------------------------------------------- definitions
 
 export interface Diagnostic {
   severity: 'error' | 'warning';
   file: string;
   path?: string;
   message: string;
-}
-
-export interface AgentView {
-  name: string;
-  agentType: AgentType;
-  description?: string;
-  /** Harness/model exactly as written in the definition (after inheriting agentDefaults). */
-  harness: string;
-  model: string;
-  /** What will actually run on this server. */
-  resolvedHarness: string;
-  resolvedModel: string;
-  effort?: string;
-  runner?: string;
-  secrets: string[];
-  mcpServers: string[];
-  skills: string[];
-  spawnableBy?: string[];
-  instructions: string;
-  file: string;
-}
-
-export interface TriggerView {
-  provider: string;
-  event: string;
-  filter?: Record<string, unknown>;
-  schedule?: { name?: string; cron: string };
-  nextRunAt?: string;
-}
-
-export interface AutomationView {
-  name: string;
-  displayName?: string;
-  enabled: boolean;
-  agent: string;
-  triggers: TriggerView[];
-  prompt: string;
-  file: string;
-}
-
-export interface RunnerView {
-  name: string;
-  description?: string;
-  os: string;
-  arch: string;
-  dockerImage?: string;
-  setupCommands: string[];
-  instanceShape?: { vcpus: number; memoryGb: number };
-}
-
-export interface ScorerView {
-  name: string;
-  slug: string;
-  description?: string;
-  agents: { name: string; includeDescendants: boolean }[];
-  labels: { value: string; description?: string; score: number }[];
-  passingScore: number;
-  samplingRate: number;
-  /** As written; empty when inherited. */
-  model: string;
-  resolvedModel: string;
-  rubric: string;
-  scopeMode: 'selected_agents' | 'task';
-  /** When true, this scorer's failures feed self-improvement. */
-  selfImprovement: boolean;
-  file: string;
-}
-
-export interface WebhookView {
-  name: string;
-  enabled: boolean;
-  authMode: 'token' | 'url_token' | 'signature';
-  signatureScheme?: string;
-  secretName: string;
-  secretConfigured: boolean;
-  deliveryIdHeader?: string;
-  /** Path to POST deliveries to (url_token secrets are not included). */
-  path: string;
-}
-
-export interface FactoryView {
-  uid: string;
-  name: string;
-  alias?: string;
-  description?: string;
-  /** Directory containing factory.yaml. */
-  path: string;
-  /** False when the files on disk failed validation; the last valid definition stays active. */
-  valid: boolean;
-  loadedAt: string;
-  diagnostics: Diagnostic[];
-  repositories: { owner: string; name: string; codeForge: string; localPath?: string; url?: string }[];
-  agents: AgentView[];
-  automations: AutomationView[];
-  runners: RunnerView[];
-  scorers: ScorerView[];
-  webhooks: WebhookView[];
-  benchmarks: BenchmarkSuiteView[];
-  /** The platform-managed agent that investigates scorer failures (configured by self-improvement/agent.md). */
-  selfImprovementAgent: { model: string; resolvedModel: string; resolvedHarness: string; guidance: string; file?: string };
-  skills: { name: string; scope: string; description?: string; file: string }[];
-  integrations: string[];
 }
 
 export interface DefinitionFile {
@@ -385,9 +350,11 @@ export interface BenchmarkTrial {
   repetitionIndex: number;
   /** The agent run executing the trial. */
   runId: string;
-  workItemId: string;
+  taskId: string;
   state: TrialState;
   error?: string;
+  /** Earlier attempts that failed and were tried again, oldest first. */
+  attempts: { runId: string; taskId: string; error?: string }[];
   scoring: TrialScoring[];
   /** Number of agent runs in the trial tree. */
   agentRuns: number;
@@ -417,11 +384,15 @@ export interface BenchmarkProgress {
 export interface BenchmarkRun {
   id: string;
   factoryUid: string;
+  /** The written summary, produced once the run has completed. */
+  narrative?: { state: 'PENDING' | 'RUNNING' | 'DONE' | 'ERROR'; text?: string };
   /** Suite slug. The launch settings below are frozen copies, so later edits to the suite do not change past results. */
   suite: string;
   suiteName: string;
   displayName?: string;
   agent: string;
+  scopeMode: 'agent' | 'task';
+  createdBy?: Principal;
   state: BenchmarkRunState;
   configurations: BenchmarkConfiguration[];
   repetitionCount: number;
@@ -534,7 +505,7 @@ export interface SelfImprovementRun {
   /** The agent whose failures this run investigates. */
   agent: string;
   trigger: 'scheduled' | 'manual';
-  workItemId: string;
+  taskId: string;
   runId: string;
   scoreIds: string[];
   failingRunIds: string[];
@@ -551,45 +522,14 @@ export interface SelfImprovementStatus {
   enabledScorers: string[];
   agents: { agent: string; unreviewedFailures: number; oldestFailureAt?: string; due: boolean; scorers: string[] }[];
   /** Newest first, each with the current state of its work item and what it proposed. */
-  runs: (SelfImprovementRun & { workItem?: WorkItem; proposals: AttentionItem[]; artifacts: Artifact[] })[];
+  runs: (SelfImprovementRun & { task?: Task; proposals: AttentionItem[]; artifacts: Artifact[] })[];
 }
 
-// ---------------------------------------------------------------- API payloads
-
-export interface CreateRunRequest {
-  prompt: string;
-  title?: string;
-  ticket_ref?: string;
-  ticket_url?: string;
-  /** Defaults to the factory's foreman. */
-  agent?: string;
-}
-export interface CreateRunResponse {
-  run_id: string;
-  work_item_id: string;
-  state: RunState;
-  run_url: string;
-}
-
-export interface WorkItemDetail {
-  workItem: WorkItem;
-  runs: Run[];
-  thread: ThreadMessage[];
-  attention: AttentionItem[];
-  artifacts: Artifact[];
-}
-
-export interface RunDetail {
-  run: Run;
-  workItem: WorkItem;
-  children: Run[];
-  events: RunEvent[];
-  scores: Score[];
-}
+// ---------------------------------------------------------------- home, human gates, live events
 
 /** One row of the Home page: a work item plus what it is waiting for. */
 export interface HomeRow {
-  workItem: WorkItem;
+  task: Task;
   rootRun: Run;
   attention: AttentionItem[];
   status: 'WAITING_ON_YOU' | 'ACTIVE' | 'COMPLETE' | 'BLOCKED' | 'FAILED';
@@ -602,45 +542,11 @@ export interface ResolveAttentionRequest {
   message?: string;
 }
 
-export interface FactoryMetrics {
-  rangeDays: number;
-  totalRuns: number;
-  runsByState: Record<string, number>;
-  runsByAgent: Record<string, number>;
-  workItemsByStage: Record<string, number>;
-  workItemsOpened: number;
-  workItemsCompleted: number;
-  changesOpened: number;
-  changesMerged: number;
-  /** Share of completed work items that needed no human follow-up besides approvals. */
-  autonomy: number | null;
-  medianCycleTimeMs: number | null;
-  medianCostPerWorkItemUsd: number | null;
-  totalCostUsd: number;
-  daily: { date: string; runs: number; opened: number; completed: number; costUsd: number }[];
-  mostExpensive: { workItemId: string; title: string; costUsd: number }[];
-  scorers: { scorer: string; scored: number; passed: number; labels: Record<string, number> }[];
-  /** The three newest self-improvement runs, regardless of the date range. */
-  selfImprovement: (SelfImprovementRun & { workItem?: WorkItem })[];
-}
-
-export interface ServerInfo {
-  version: string;
-  /** Models and harnesses offered in pickers (benchmark configurations, scorer judge model). */
-  models: { id: string; label: string }[];
-  harnesses: string[];
-  efforts: string[];
-  mode: 'local' | 'cloud';
-  defaultHarness: string;
-  authRequired: boolean;
-  workers: { id: string; lastSeenAt: string; active: number }[];
-}
-
-/** Server-sent event payloads on GET /api/v1/events. */
+/** What the engine announces as it happens; the server turns these into the API's live events. */
 export type LiveEvent =
   | { type: 'run'; run: Run }
   | { type: 'run_event'; runId: string; event: RunEvent }
-  | { type: 'work_item'; workItem: WorkItem }
+  | { type: 'task'; task: Task }
   | { type: 'thread'; message: ThreadMessage }
   | { type: 'attention'; item: AttentionItem }
   | { type: 'artifact'; artifact: Artifact }

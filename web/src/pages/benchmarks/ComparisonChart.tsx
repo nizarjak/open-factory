@@ -3,25 +3,33 @@
  * different units, so each gets its own small bar chart with its own scale;
  * the configuration that does best on a measure is the one in the accent.
  */
-import type { BenchmarkConfigurationResult } from '../../types';
+import type { BenchmarkConfigurationAggregate } from '../../types';
 import { useWidth } from '../../components/charts';
+import { avgCostPerTrial, avgWallTimeS } from '../../lib/benchmarks';
 import { formatCost, formatDuration, formatPercent } from '../../lib/format';
+
+/** One configuration of the run with its aggregate; the name comes from the run's launch settings. */
+export interface ComparisonRow {
+  uid: string;
+  name: string;
+  metrics: BenchmarkConfigurationAggregate;
+}
 
 interface Metric {
   key: string;
   title: string;
   hint: string;
   better: 'higher' | 'lower';
-  value: (r: BenchmarkConfigurationResult) => number | null;
+  value: (r: ComparisonRow) => number | null;
   format: (v: number) => string;
   /** Fixed top of the scale, when the measure has one. */
   max?: number;
 }
 
 const METRICS: Metric[] = [
-  { key: 'quality', title: 'Overall quality', hint: 'mean of scorer means, higher is better', better: 'higher', value: (r) => r.overallMean, format: (v) => formatPercent(v), max: 1 },
-  { key: 'cost', title: 'Cost per trial', hint: 'average, lower is better', better: 'lower', value: (r) => r.avgCostUsdPerTrial, format: (v) => formatCost(v) },
-  { key: 'time', title: 'Duration per trial', hint: 'average wall time, lower is better', better: 'lower', value: (r) => r.avgWallTimeS, format: (v) => formatDuration(v * 1000) },
+  { key: 'quality', title: 'Overall quality', hint: 'mean of scorer means, higher is better', better: 'higher', value: (r) => r.metrics.overall_mean, format: (v) => formatPercent(v), max: 1 },
+  { key: 'cost', title: 'Cost per trial', hint: 'average, lower is better', better: 'lower', value: (r) => avgCostPerTrial(r.metrics), format: (v) => formatCost(v) },
+  { key: 'time', title: 'Duration per trial', hint: 'average wall time, lower is better', better: 'lower', value: (r) => avgWallTimeS(r.metrics), format: (v) => formatDuration(v * 1000) },
 ];
 
 const ROW_H = 26;
@@ -38,7 +46,7 @@ function truncate(text: string, maxChars: number): string {
   return text.length > maxChars ? `${text.slice(0, Math.max(1, maxChars - 1))}…` : text;
 }
 
-function MetricBars({ metric, results }: { metric: Metric; results: readonly BenchmarkConfigurationResult[] }) {
+function MetricBars({ metric, results }: { metric: Metric; results: readonly ComparisonRow[] }) {
   const [ref, width] = useWidth<HTMLDivElement>();
   const values = results.map((r) => metric.value(r));
   const present = values.filter((v): v is number => v !== null && v !== undefined && Number.isFinite(v));
@@ -50,7 +58,7 @@ function MetricBars({ metric, results }: { metric: Metric; results: readonly Ben
   const labelW = Math.min(150, Math.max(70, Math.round(width * 0.34)));
   const trackW = Math.max(0, width - labelW - VALUE_W);
   const height = results.length * ROW_H;
-  const summary = results.map((r, i) => `${r.configuration}: ${values[i] == null ? 'no data' : metric.format(values[i] as number)}`).join('; ');
+  const summary = results.map((r, i) => `${r.name}: ${values[i] == null ? 'no data' : metric.format(values[i] as number)}`).join('; ');
 
   return (
     <div className="cmp" ref={ref}>
@@ -67,12 +75,12 @@ function MetricBars({ metric, results }: { metric: Metric; results: readonly Ben
             const w = has && max > 0 ? Math.max(2, (v / max) * trackW) : 0;
             const isBest = has && best !== undefined && v === best;
             return (
-              <g key={r.configuration}>
-                <title>{`${r.configuration}: ${has ? metric.format(v) : 'no data yet'}`}</title>
+              <g key={r.uid}>
+                <title>{`${r.name}: ${has ? metric.format(v) : 'no data yet'}`}</title>
                 {/* The whole row is the hover target, not just the painted bar. */}
                 <rect x={0} y={i * ROW_H} width={width} height={ROW_H} fill="transparent" />
                 <text className={isBest ? 'cmp__label cmp__label--best' : 'cmp__label'} x={labelW - 8} y={i * ROW_H + ROW_H / 2 + 4} textAnchor="end">
-                  {truncate(r.configuration, Math.floor((labelW - 8) / 6.3))}
+                  {truncate(r.name, Math.floor((labelW - 8) / 6.3))}
                 </text>
                 {has && w > 0 && <path className={isBest ? 'cmp__bar cmp__bar--best' : 'cmp__bar'} d={barPath(labelW + 1, y, w, BAR_H)} />}
                 <text className={isBest ? 'cmp__value cmp__value--best' : 'cmp__value'} x={labelW + 1 + w + 6} y={i * ROW_H + ROW_H / 2 + 4}>
@@ -87,7 +95,7 @@ function MetricBars({ metric, results }: { metric: Metric; results: readonly Ben
   );
 }
 
-export function ComparisonChart({ results }: { results: readonly BenchmarkConfigurationResult[] }) {
+export function ComparisonChart({ results }: { results: readonly ComparisonRow[] }) {
   return (
     <div className="cmp-grid">
       {METRICS.map((m) => (
