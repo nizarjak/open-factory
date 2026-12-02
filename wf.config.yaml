@@ -1,5 +1,7 @@
-# Local development setup for working on warp-factories itself.
+# Local development setup for working on open-factory itself.
 # `npm run dev` starts the control plane on :4400 with the demo factory and the scripted mock harness.
+# For your own factories and repositories, copy this file to wf.config.local.yaml (gitignored); when
+# it exists it is read instead of this one.
 definitions:
   # A working copy, so scorers, benchmark suites and approved definition changes made while
   # running never modify the example. Delete .wf to start over from the example.

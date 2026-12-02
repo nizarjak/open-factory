@@ -1,6 +1,6 @@
 # Control plane + worker image. One image, two roles:
-#   docker run ... warp-factories serve                      (control plane, with an embedded worker by default)
-#   docker run ... warp-factories worker --server <url>      (worker only)
+#   docker run ... open-factory serve                        (control plane, with an embedded worker by default)
+#   docker run ... open-factory worker --server <url>        (worker only)
 FROM node:24-slim AS build
 WORKDIR /app
 COPY package.json package-lock.json ./

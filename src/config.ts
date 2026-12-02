@@ -173,7 +173,10 @@ const bool = (v: string | undefined) => (v === undefined ? undefined : !['0', 'f
 const num = (v: string | undefined) => (v === undefined || v === '' ? undefined : Number(v));
 
 export function loadConfig(overrides: ConfigOverrides = {}, env: NodeJS.ProcessEnv = process.env, cwd = process.cwd()): Config {
-  const file = overrides.configFile ?? env.WF_CONFIG ?? path.join(cwd, 'wf.config.yaml');
+  // wf.config.local.yaml (gitignored) takes the place of the checked-in wf.config.yaml when present, so a
+  // machine's own factories and repositories stay out of the repository. (Not in Warp.)
+  const local = path.join(cwd, 'wf.config.local.yaml');
+  const file = overrides.configFile ?? env.WF_CONFIG ?? (fs.existsSync(local) ? local : path.join(cwd, 'wf.config.yaml'));
   const fileDir = path.dirname(path.resolve(cwd, file));
   const raw: any = fs.existsSync(file) ? (YAML.parse(fs.readFileSync(file, 'utf8')) ?? {}) : {};
   const rel = (p: string) => path.resolve(fileDir, p);
@@ -224,12 +227,12 @@ export function loadConfig(overrides: ConfigOverrides = {}, env: NodeJS.ProcessE
       backend: ((b) => (b === 'docker' || b === 'kubernetes' ? b : 'direct'))(env.WF_WORKER_BACKEND ?? raw.worker?.backend),
       kubernetes: {
         bin: env.WF_KUBECTL_BIN ?? raw.worker?.kubernetes?.bin ?? 'kubectl', namespace: env.WF_K8S_NAMESPACE ?? raw.worker?.kubernetes?.namespace ?? 'default',
-        image: env.WF_K8S_IMAGE ?? raw.worker?.kubernetes?.image ?? env.WF_DOCKER_IMAGE ?? 'warp-factories:latest', dataClaim: env.WF_K8S_DATA_CLAIM ?? raw.worker?.kubernetes?.dataClaim ?? 'warp-factories-data',
+        image: env.WF_K8S_IMAGE ?? raw.worker?.kubernetes?.image ?? env.WF_DOCKER_IMAGE ?? 'open-factory:latest', dataClaim: env.WF_K8S_DATA_CLAIM ?? raw.worker?.kubernetes?.dataClaim ?? 'open-factory-data',
         serviceAccount: raw.worker?.kubernetes?.serviceAccount, startTimeout: raw.worker?.kubernetes?.startTimeout ?? '5m', podOverrides: raw.worker?.kubernetes?.podOverrides,
       },
       passEnv: raw.worker?.passEnv ?? DEFAULT_PASS_ENV,
       docker: {
-        bin: env.WF_DOCKER_BIN ?? raw.worker?.docker?.bin ?? 'docker', image: env.WF_DOCKER_IMAGE ?? raw.worker?.docker?.image ?? 'warp-factories:latest',
+        bin: env.WF_DOCKER_BIN ?? raw.worker?.docker?.bin ?? 'docker', image: env.WF_DOCKER_IMAGE ?? raw.worker?.docker?.image ?? 'open-factory:latest',
         network: env.WF_DOCKER_NETWORK ?? raw.worker?.docker?.network, extraArgs: raw.worker?.docker?.extraArgs ?? [],
       },
     },

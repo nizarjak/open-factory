@@ -14,6 +14,7 @@ export const mintUid = () => randomBytes(16).toString('base64url');
 
 /** Deterministic UUID (version 5 layout) for a named resource of a factory. */
 export function resourceUid(factoryUid: string, kind: ResourceKind, name: string): string {
+  // The prefix is the project's former name. Changing it would change every derived UID (links, stored references).
   const h = createHash('sha1').update(`warp-factories:${factoryUid}:${kind}:${name}`).digest();
   h[6] = (h[6] & 0x0f) | 0x50;
   h[8] = (h[8] & 0x3f) | 0x80;

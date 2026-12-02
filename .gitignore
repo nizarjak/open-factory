@@ -5,3 +5,10 @@ web/dist/
 .env
 *.log
 .DS_Store
+
+# Machine-local setup: your own factories, server config and compose overlays stay out of git.
+factories/
+wf.config.local.yaml
+deploy/.env
+deploy/docker-compose.*.yml
+deploy/wf.config.*.yaml

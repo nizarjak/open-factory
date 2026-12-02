@@ -13,7 +13,7 @@ export interface McpClient {
   close(): void;
 }
 
-const INIT = { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'warp-factories-native', version: '1' } };
+const INIT = { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'open-factory-native', version: '1' } };
 const resultOf = (r: { content?: { type: string; text?: string }[]; isError?: boolean; structuredContent?: unknown } | undefined): McpResult => ({
   text: (r?.content ?? []).map((b) => (b.type === 'text' ? b.text ?? '' : `[${b.type}]`)).join('\n') || (r?.structuredContent ? JSON.stringify(r.structuredContent) : ''),
   isError: !!r?.isError,

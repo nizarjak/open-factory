@@ -1,4 +1,4 @@
-# warp-factories
+# open-factory
 
 A self-hostable software factory: a team of AI agents that takes a request — a prompt, a labeled
 issue, a webhook, a schedule — through triage, spec, implementation and review, and hands a person
@@ -46,7 +46,9 @@ npm run wf -- init factory --name payments --repo acme/payments-service
 ```
 
 That writes a definition with the default foreman, triage, spec, implement and review agents.
-Tell the server where the repository lives in `wf.config.yaml`:
+Tell the server where the repository lives in `wf.config.local.yaml`, which is gitignored and,
+when present, is read instead of the checked-in `wf.config.yaml` (copy that one as a start).
+Factories of your own can live under `factories/`, which is gitignored too:
 
 ```yaml
 definitions: [factory]
@@ -73,7 +75,7 @@ whose diff you review in the UI. The factory never merges.
 worker:
   backend: docker                  # default: direct
   docker:
-    image: warp-factories:latest   # used when a runner names no image; must contain `claude` and git
+    image: open-factory:latest   # used when a runner names no image; must contain `claude` and git
     network: factory-internal      # optional; see below
 ```
 
@@ -635,7 +637,7 @@ work), timeouts, cursor pagination behind `for await`, and errors that carry the
 It needs only `fetch`.
 
 ```ts
-import { FactoryClient } from 'warp-factories/sdk';
+import { FactoryClient } from 'open-factory/sdk';
 
 const wf = new FactoryClient({ baseUrl: 'http://localhost:4400', apiKey: process.env.WF_API_KEY });
 const { run_id } = await wf.factories.run('demo', { prompt: 'Fix the flaky login test' });

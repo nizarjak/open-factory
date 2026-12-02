@@ -13,7 +13,7 @@
 # endpoint (<WF_PUBLIC_URL>/api/v1/mcp/factory, with the API key as the bearer token); its
 # definition is then kept under /data. The control plane also keeps evidence files and its
 # secrets key there, so that volume has to survive restarts as well as the database.
-name: warp-factories
+name: open-factory
 services:
   db:
     image: postgres:17
@@ -30,7 +30,7 @@ services:
 
   server:
     build: ..
-    image: warp-factories:latest
+    image: open-factory:latest
     command: ["serve"]
     depends_on:
       db:
@@ -54,7 +54,7 @@ services:
       - data:/data
 
   worker:
-    image: warp-factories:latest
+    image: open-factory:latest
     command: ["worker", "--server", "http://server:4400"]
     depends_on:
       server:

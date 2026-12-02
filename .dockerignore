@@ -5,3 +5,6 @@ web/dist
 .wf
 .git
 .env
+factories
+wf.config.local.yaml
+deploy

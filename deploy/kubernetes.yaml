@@ -58,7 +58,7 @@ spec:
     spec:
       containers:
         - name: server
-          image: REGISTRY/warp-factories:TAG
+          image: REGISTRY/open-factory:TAG
           args: [serve]
           ports: [{ containerPort: 4400 }]
           env:
@@ -91,13 +91,13 @@ spec:
       containers:
         - name: worker
           # This image also needs `kubectl` on its PATH.
-          image: REGISTRY/warp-factories:TAG
+          image: REGISTRY/open-factory:TAG
           args: [worker, --server, "http://factory-server.factory.svc:4400"]
           env:
             - { name: WF_WORKER_BACKEND, value: kubernetes }
             - { name: WF_K8S_NAMESPACE, value: factory }
             - { name: WF_K8S_DATA_CLAIM, value: factory-worker-data }
-            - { name: WF_K8S_IMAGE, value: REGISTRY/warp-factories:TAG }
+            - { name: WF_K8S_IMAGE, value: REGISTRY/open-factory:TAG }
             - { name: WF_POD_IP, valueFrom: { fieldRef: { fieldPath: status.podIP } } }   # task pods reach the worker's egress proxy here
             - { name: WF_WORKER_TOKEN, valueFrom: { secretKeyRef: { name: factory, key: worker-token } } }
             - { name: ANTHROPIC_API_KEY, valueFrom: { secretKeyRef: { name: factory, key: anthropic-api-key } } }

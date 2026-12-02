@@ -17,11 +17,11 @@ function initSandboxRepos(cfg: Config) {
   for (const [name, src] of Object.entries(cfg.repositories)) {
     if (!src.init || !src.path || fs.existsSync(path.join(src.path, '.git'))) continue;
     fs.mkdirSync(src.path, { recursive: true });
-    fs.writeFileSync(path.join(src.path, 'README.md'), `# ${name}\n\nSandbox repository created by warp-factories for local development.\n`);
+    fs.writeFileSync(path.join(src.path, 'README.md'), `# ${name}\n\nSandbox repository created by open-factory for local development.\n`);
     const run = (...args: string[]) => execFileSync('git', args, { cwd: src.path, stdio: 'ignore' });
     run('init', '-b', 'main');
     run('add', '.');
-    run('-c', 'user.name=warp-factories', '-c', 'user.email=sandbox@factory.invalid', 'commit', '-m', 'Initial commit');
+    run('-c', 'user.name=open-factory', '-c', 'user.email=sandbox@factory.invalid', 'commit', '-m', 'Initial commit');
     console.log(`  created sandbox repository ${name} at ${src.path}`);
   }
 }
@@ -42,7 +42,7 @@ export async function start(cfg: Config, opts: { watch: boolean }) {
   const store: Store = cfg.databaseUrl ? await (await import('../core/store-pg.js')).PgStore.open(cfg.databaseUrl) : new SqliteStore(path.join(cfg.dataDir, 'factory.db'));
   const engine = await new Engine(store, cfg).init();
 
-  console.log(`warp-factories ${VERSION} (${cfg.mode})`);
+  console.log(`open-factory ${VERSION} (${cfg.mode})`);
   initSandboxRepos(cfg);
   if (!cfg.definitions.length) console.log('  no factory definitions configured — pass --definition <dir> or create one with `wf init <dir>`');
   const definitions = () => [...cfg.definitions, ...engine.created.filter((d) => !cfg.definitions.some((x) => x.path === d.path))];

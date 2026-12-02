@@ -74,7 +74,7 @@ function kubernetes(cfg: Config, job: TurnJob, cwd: string, command: string, arg
   if (job.sandbox?.memoryGb) limits.memory = `${job.sandbox.memoryGb}Gi`;
   const image = job.sandbox?.image ?? k.image;
   const pod = deepMerge({
-    metadata: { labels: { 'app.kubernetes.io/managed-by': 'warp-factories', 'warp-factories/run': job.runId.toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 60) } },
+    metadata: { labels: { 'app.kubernetes.io/managed-by': 'open-factory', 'open-factory/run': job.runId.toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 60) } },
     spec: {
       restartPolicy: 'Never', automountServiceAccountToken: false,
       ...(k.serviceAccount ? { serviceAccountName: k.serviceAccount } : {}),
