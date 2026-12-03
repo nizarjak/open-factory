@@ -712,3 +712,7 @@ examples/        demo factory used by `npm run dev`
 Local state lives in `.wf/` (database, definition repositories, workspaces, sandbox repository);
 delete it to start over. The database is migrated in place when its schema changes, and a copy is
 kept next to it first (`factory.db.before-*.bak`).
+
+## License
+
+[MIT](LICENSE). The software is provided as is, without warranty of any kind.
