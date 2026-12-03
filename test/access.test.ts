@@ -205,3 +205,23 @@ test('changes made through the API are in the audit trail, and insights point at
   assert.match(JSON.stringify(task), /foreman failed 2 times the same way/);
   assert.equal((await call(OWNER, 'POST', `/app/factory/${F}/insights/no-such/fix`)).status, 404);
 });
+
+test('a download link opened in a browser uses the key cookie, and each visit signs a fresh ten-minute URL', async () => {
+  const { run } = await engine.dispatch(F, { prompt: 'attach a file', source: { kind: 'api' } });
+  const a = await engine.attachFile(run.id, { filename: 'notes.txt', mimeType: 'text/plain', data: Buffer.from('hello') });
+  const open = (headers: Record<string, string>, method = 'GET') => fetch(`${base}/agent/artifacts/${a.id}/download`, { method, headers, redirect: 'manual' });
+  assert.equal((await open({})).status, 401);
+  assert.equal((await open({ cookie: 'wf_key=wfk_made-up' })).status, 401);
+  const first = await open({ cookie: `wf_key=${OWNER}` });
+  assert.equal(first.status, 302);
+  assert.equal(first.headers.get('cache-control'), 'no-store');
+  const exp = Number(new URL(first.headers.get('location')!).searchParams.get('exp'));
+  assert.ok(Math.abs(exp - (Date.now() / 1000 + 600)) < 30, 'the signed URL lasts about ten minutes');
+  assert.equal(await (await fetch(first.headers.get('location')!)).text(), 'hello');
+  await new Promise((r) => setTimeout(r, 1100));
+  assert.notEqual((await open({ cookie: `wf_key=${OWNER}` })).headers.get('location'), first.headers.get('location'), 'another visit, another URL');
+  // The cookie is honoured on that route only.
+  assert.equal((await call(undefined, 'GET', '/factory')).status, 401);
+  assert.equal((await fetch(`${base}/factory`, { headers: { cookie: `wf_key=${OWNER}` } })).status, 401);
+  await engine.cancelRun(run.id);
+});

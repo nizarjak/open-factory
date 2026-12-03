@@ -12,6 +12,7 @@ import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { type Context, Hono } from 'hono';
+import { getCookie } from 'hono/cookie';
 import { ApiError, type Engine } from '../core/engine.js';
 import type { Principal } from '../core/types.js';
 import { verifyGithubSignature } from '../core/webhooks.js';
@@ -35,7 +36,12 @@ export function createApp(engine: Engine, opts: { version: string; webDir?: stri
   const { cfg } = engine;
   const app = new Hono();
   const api = new Hono();
-  const bearer = (c: Context) => /^Bearer\s+(.+)$/i.exec(c.req.header('authorization') ?? '')?.[1] ?? c.req.query('token');
+  // A browser can't add a header to a link it follows, so the artifact download redirect also takes the
+  // key from the `wf_key` cookie the web UI sets. Only there: it hands out a short-lived signed URL and
+  // changes nothing, so a cookie riding along on a cross-site request can't do harm. (Not in Warp.)
+  const DOWNLOAD = /^\/api\/v1\/agent\/artifacts\/[^/]+\/download$/;
+  const bearer = (c: Context) => /^Bearer\s+(.+)$/i.exec(c.req.header('authorization') ?? '')?.[1] ?? c.req.query('token')
+    ?? (c.req.method === 'GET' && DOWNLOAD.test(c.req.path) ? getCookie(c, 'wf_key') : undefined);
   const problem = (c: Context, err: ApiError) =>
     c.body(JSON.stringify(problemBody(err, c.req.path)), err.status as 400, { 'content-type': 'application/problem+json' });
 

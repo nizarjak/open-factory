@@ -25,7 +25,20 @@ function readStoredKey(): string {
   }
 }
 
+/**
+ * Mirrors the key into a cookie for artifact download links (`/agent/artifacts/:id/download`), which a
+ * browser follows without our bearer header. Cookies ignore the port, so the link works on the API's own
+ * port too. The server accepts the cookie on that route only.
+ */
+function writeKeyCookie(key: string): void {
+  const attrs = `Path=/api/v1/agent/artifacts; SameSite=Lax${window.location.protocol === 'https:' ? '; Secure' : ''}`;
+  document.cookie = key
+    ? `wf_key=${encodeURIComponent(key)}; ${attrs}; Max-Age=31536000`
+    : `wf_key=; ${attrs}; Max-Age=0`;
+}
+
 let state: AuthState = { key: readStoredKey(), needsKey: false, required: false, epoch: 0 };
+writeKeyCookie(state.key);
 /** After "Not now" the prompt stays closed until the user reopens it, however many 401s follow. */
 let dismissed = false;
 const listeners = new Set<() => void>();
@@ -50,6 +63,7 @@ export const auth = {
     } catch {
       // Storage unavailable (private mode): the key still works for this session.
     }
+    writeKeyCookie(trimmed);
     dismissed = false;
     set({ key: trimmed, needsKey: false, required: false, epoch: state.epoch + 1 });
   },

@@ -295,7 +295,11 @@ export function platformRoutes(api: Hono, { engine, principal, access }: RouteCo
     if (a.kind === 'SPEC') return c.json({ artifact_uid: a.id, artifact_type: 'PLAN', created_at: a.createdAt, data: { document_uid: a.id, title: a.title, url: a.url ?? `${cfg.publicUrl}/tasks/${a.taskId}?artifact=${a.id}` } });
     throw new ApiError(404, 'resource_not_found', 'unsupported artifact type');
   });
-  api.get('/agent/artifacts/:artifactUid/download', async (c) => c.redirect(engine.artifactUrl(await fileOf(c)).url, 302));
+  // Each visit signs a fresh URL valid for ten minutes; the link to this endpoint itself never expires.
+  api.get('/agent/artifacts/:artifactUid/download', async (c) => {
+    c.header('cache-control', 'no-store');
+    return c.redirect(engine.artifactUrl(await fileOf(c), 600).url, 302);
+  });
   // The signed URL the two endpoints above hand out; a public artifact needs no signature.
   api.get('/agent/artifacts/:artifactUid/content', async (c) => {
     const a = await fileOf(c);
