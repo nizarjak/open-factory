@@ -7,7 +7,9 @@
 #   WF_PUBLISH_PORT               the host port, default 4400
 #   WF_PUBLIC_URL                 the address people and webhooks reach the server at
 #   POSTGRES_PASSWORD             default "factory"
-#   ANTHROPIC_API_KEY             for the workers; or store a harness key per factory under Secrets
+#   ANTHROPIC_API_KEY             for the workers, or
+#   CLAUDE_CODE_OAUTH_TOKEN       a Claude subscription token from `claude setup-token`;
+#                                 either can instead be stored per factory under Secrets
 #
 # The server starts with no factories. Create one with the `create_factory` tool of its MCP
 # endpoint (<WF_PUBLIC_URL>/api/v1/mcp/factory, with the API key as the bearer token); its
@@ -62,8 +64,11 @@ services:
     deploy:
       replicas: 2
     environment:
-      WF_WORKER_TOKEN: ${WF_WORKER_TOKEN:?set a worker token}
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      - WF_WORKER_TOKEN=${WF_WORKER_TOKEN:?set a worker token}
+      # Claude Code's credential, whichever is set: an API key, or a subscription token from
+      # `claude setup-token`. A name without a value is passed through only when it is set.
+      - ANTHROPIC_API_KEY
+      - CLAUDE_CODE_OAUTH_TOKEN
     volumes:
       - workspaces:/data
 

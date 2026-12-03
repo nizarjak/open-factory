@@ -21,6 +21,9 @@ ARG KUBECTL_VERSION=v1.31.0
 RUN if [ "$INSTALL_KUBECTL" = "true" ]; then apt-get update && apt-get install -y --no-install-recommends curl \
     && curl -fsSL -o /usr/local/bin/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/$(dpkg --print-architecture)/kubectl" \
     && chmod +x /usr/local/bin/kubectl && rm -rf /var/lib/apt/lists/*; fi
+# Certificate authorities of Amazon RDS, so a connection to an RDS database can be verified
+# (NODE_EXTRA_CA_CERTS points here in deploy/aws).
+ADD --chmod=644 https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem /etc/ssl/certs/rds-global-bundle.pem
 WORKDIR /app
 COPY --from=build /app/package.json ./
 COPY --from=build /app/node_modules node_modules

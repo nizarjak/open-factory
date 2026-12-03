@@ -169,6 +169,18 @@ export type ConfigOverrides = Partial<Pick<Config, 'host' | 'port' | 'dataDir' |
   configFile?: string;
 };
 
+/**
+ * The database as separate settings, the way a secret manager hands out a generated database
+ * credential (AWS ECS injects each field of an RDS secret as its own variable). (Not in Warp.)
+ */
+export function databaseUrlFromParts(env: NodeJS.ProcessEnv): string | undefined {
+  if (!env.WF_DATABASE_HOST) return undefined;
+  const enc = encodeURIComponent;
+  const auth = env.WF_DATABASE_USER ? `${enc(env.WF_DATABASE_USER)}${env.WF_DATABASE_PASSWORD ? `:${enc(env.WF_DATABASE_PASSWORD)}` : ''}@` : '';
+  const query = env.WF_DATABASE_SSLMODE ? `?sslmode=${enc(env.WF_DATABASE_SSLMODE)}` : '';
+  return `postgres://${auth}${env.WF_DATABASE_HOST}:${env.WF_DATABASE_PORT || 5432}/${enc(env.WF_DATABASE_NAME || 'postgres')}${query}`;
+}
+
 const bool = (v: string | undefined) => (v === undefined ? undefined : !['0', 'false', 'no', ''].includes(v.toLowerCase()));
 const num = (v: string | undefined) => (v === undefined || v === '' ? undefined : Number(v));
 
@@ -278,7 +290,7 @@ export function loadConfig(overrides: ConfigOverrides = {}, env: NodeJS.ProcessE
       webhookSecret: env.WF_AZURE_DEVOPS_WEBHOOK_SECRET ?? raw.azureDevops?.webhookSecret,
       identity: env.WF_AZURE_DEVOPS_IDENTITY?.split(',').map((x) => x.trim()).filter(Boolean) ?? (raw.azureDevops?.identity ? [raw.azureDevops.identity].flat().map(String) : undefined),
     },
-    databaseUrl: env.WF_DATABASE_URL ?? env.DATABASE_URL ?? raw.database?.url ?? raw.databaseUrl,
+    databaseUrl: env.WF_DATABASE_URL ?? env.DATABASE_URL ?? databaseUrlFromParts(env) ?? raw.database?.url ?? raw.databaseUrl,
     benchmarks: { maxAttempts: Math.max(1, Number(env.WF_BENCHMARK_MAX_ATTEMPTS ?? raw.benchmarks?.maxAttempts ?? 2) || 2) },
     inference: {
       endpoints: ((raw.inference?.endpoints ?? []) as Record<string, any>[]).map((e) => ({
